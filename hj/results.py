@@ -2,16 +2,17 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable, Iterator
+from typing import TYPE_CHECKING
 
-import matplotlib.colors as mcolors
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import seaborn as sns
 
 from hj.diagnostics import outcome_diagnostics
 from hj.state import StopCode
 from hj.statistics import outcome_intervals, replicate_intervals
+
+if TYPE_CHECKING:
+    from matplotlib.axes import Axes
 
 __all__ = ["Results", "STOPCODE_COLORS"]
 
@@ -47,6 +48,11 @@ def _codes(labels: Iterable[LabelOrEnum]) -> list[int]:
     return [_to_code(lbl) for lbl in labels]
 
 
+def _remove_legend(ax: Axes) -> None:
+    if (legend := ax.get_legend()) is not None:
+        legend.remove()
+
+
 class Results:
     def __init__(self, df: pd.DataFrame):
         self.df = df
@@ -73,7 +79,7 @@ class Results:
                 else g
                 for code, g in df.groupby("stop_code", sort=False)
             ]
-            df = pd.concat(parts, ignore_index=True)
+            df = pd.concat(parts, ignore_index=True) if parts else df.iloc[0:0]
         return df
 
     def _iter_outcome_slices(
@@ -92,11 +98,13 @@ class Results:
 
     def plot_phase_plane(
         self,
-        ax: plt.Axes,
+        ax: Axes,
         exclude: tuple[LabelOrEnum, ...] = ("ION",),
         xrange: tuple[float, float] = (1e-2, 1e3),
         yrange: tuple[float, float] = (1, 1e5),
     ) -> None:
+        import matplotlib.colors as mcolors
+
         df = self.filter_outcomes(exclude=list(exclude))
         cmap = mcolors.ListedColormap([_HEX_BY_ID[i] for i in sorted(_HEX_BY_ID)])
         ax.scatter(
@@ -121,11 +129,13 @@ class Results:
 
     def plot_stopping_cdf(
         self,
-        ax: plt.Axes,
+        ax: Axes,
         include: tuple[LabelOrEnum, ...] = ("ION", "TD", "HJ"),
         xrange: tuple[float, float] = (1e-3, 11.99),
         yrange: tuple[float, float] = (0.01, 1),
     ) -> None:
+        import seaborn as sns
+
         df = self.filter_outcomes(include=list(include)).assign(
             stopping_time_Gyr=lambda d: d["stop_time"] / 1e3,
             stopping_label=lambda d: d["stop_code"].map(_ID_TO_LABEL),
@@ -153,15 +163,17 @@ class Results:
             xlabel=r"$T_{\mathrm{stop}}$ / Gyr",
             ylabel="CDF",
         )
-        ax.legend().remove()
+        _remove_legend(ax)
 
     def plot_sma_distribution(
         self,
-        ax: plt.Axes,
+        ax: Axes,
         conditions: tuple[LabelOrEnum, ...] = ("NM", "TD", "HJ", "WJ"),
         cumulative: bool = True,
         drop_frac: float = 0,
     ) -> None:
+        import seaborn as sns
+
         df = self.filter_outcomes(
             include=list(conditions), sample_frac={"NM": 1 - drop_frac}
         )
@@ -187,7 +199,7 @@ class Results:
 
     def plot_sma_scatter(
         self,
-        ax: plt.Axes,
+        ax: Axes,
         conditions: tuple[LabelOrEnum, ...] = ("NM", "TD", "HJ", "WJ"),
         drop_frac: float = 0.95,
         xrange: tuple[float, float] = (0.5, 15),
@@ -217,7 +229,7 @@ class Results:
             xlabel="$r$ / pc",
             ylabel="$a$ / au",
         )
-        ax.legend().remove()
+        _remove_legend(ax)
 
     def compute_outcome_probabilities(
         self,
@@ -301,7 +313,7 @@ class Results:
             return empty
 
         sub = self.df.loc[binned.isin(valid_bins)]
-        grouped = sub.groupby(pd.cut(sub[label].abs(), bin_edges))[
+        grouped = sub.groupby(pd.cut(sub[label].abs(), bin_edges), observed=True)[
             "stop_code"
         ].value_counts(normalize=True)
         if grouped.empty:
@@ -311,7 +323,7 @@ class Results:
 
     def plot_projected_probability(
         self,
-        ax: plt.Axes,
+        ax: Axes,
         linestyle: str = "solid",
         xrange: tuple[float, float] = (1e-1, 1e1),
         yrange: tuple[float, float] = (1e-4, 1),

@@ -63,3 +63,19 @@ def test_critical_radii_returns_named_bundle():
     np.testing.assert_array_equal(td, critical_radii.td)
     np.testing.assert_array_equal(hj, critical_radii.hj)
     np.testing.assert_array_equal(wj, critical_radii.wj)
+
+
+def test_active_index_helpers_preserve_order_and_reset_flags():
+    active_idx = np.arange(5, dtype=np.int64)
+    needs_nbody = np.array([False, True, False, True, False], dtype=np.bool_)
+    out_idx = np.empty(5, dtype=np.int64)
+
+    n_nbody = core.collect_nbody_indices(active_idx, 5, needs_nbody, out_idx)
+    assert n_nbody == 2
+    np.testing.assert_array_equal(out_idx[:n_nbody], [1, 3])
+    assert not needs_nbody.any()
+
+    stop_codes = np.array([0, -1, 2, -1, 3], dtype=np.int8)
+    n_active = core.compact_active(active_idx, 5, stop_codes)
+    assert n_active == 2
+    np.testing.assert_array_equal(active_idx[:n_active], [1, 3])

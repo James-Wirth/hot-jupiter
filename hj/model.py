@@ -3,28 +3,37 @@ from __future__ import annotations
 import json
 import logging
 import re
-from dataclasses import asdict
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from hj import config
 from hj.clusters import Cluster
+from hj.config import ExperimentConfig, ModelConfig
+from hj.core import IAS15_ADAPTIVE_MODE, IAS15_MIN_DT
 from hj.evolution import run_simulation, sample_initial_conditions
-from hj.numerics import NumericalSettings
 from hj.provenance import runtime_metadata
-from hj.results import Results
+
+if TYPE_CHECKING:
+    from hj.results import Results
 
 __all__ = ["HJModel"]
 
 logger = logging.getLogger(__name__)
+_RUN_DIR_RE = re.compile(r"run_(\d+)$")
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    tmp_path = path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2) + "\n")
+    tmp_path.replace(path)
 
 
 class HJModel:
-    def __init__(self, name: str, base_dir: Path | None = None):
+    def __init__(self, name: str, base_dir: Path | str | None = None):
         if base_dir is None:
             base_dir = Path(__file__).resolve().parent.parent / "data"
         self.name = name
@@ -37,6 +46,13 @@ class HJModel:
         self._results_cached: Results | None = None
 
         logger.info("Initialized HJModel for experiment '%s'.", self.name)
+
+    def __repr__(self) -> str:
+        return f"HJModel(name={self.name!r}, base_dir={self.base_dir!r})"
+
+    @classmethod
+    def from_config(cls, experiment: ExperimentConfig) -> HJModel:
+        return cls(name=experiment.name, base_dir=experiment.base_dir)
 
     def _load_runs(self) -> pd.DataFrame:
         files = sorted(self.exp_path.glob("run_*/results.parquet"))
@@ -73,42 +89,49 @@ class HJModel:
     @property
     def results(self) -> Results:
         if self._results_cached is None:
+            from hj.results import Results
+
             self._results_cached = Results(self.df)
         return self._results_cached
 
     def _allocate_new_run_dir(self) -> Path:
-        existing = [
-            d
+        indices = [
+            int(match.group(1))
             for d in self.exp_path.iterdir()
-            if d.is_dir() and re.match(r"run_(\d+)$", d.name)
+            if d.is_dir() and (match := _RUN_DIR_RE.match(d.name)) is not None
         ]
-        if existing:
-            indices = sorted(int(re.search(r"\d+", d.name).group()) for d in existing)
-            next_index = indices[-1] + 1
-        else:
-            next_index = 0
+        next_index = max(indices) + 1 if indices else 0
         run_dir = self.exp_path / f"run_{next_index:03d}"
         run_dir.mkdir(parents=True, exist_ok=False)
         logger.info("Created new run directory: %s", run_dir)
         return run_dir
+
+    def run_config(self, experiment: ExperimentConfig) -> None:
+        self.run(
+            time=experiment.time_myr,
+            num_systems=experiment.num_systems,
+            cluster=experiment.build_cluster(),
+            config=experiment.model,
+            hybrid_switch=experiment.hybrid_switch,
+            seed=experiment.seed,
+            n_jobs=experiment.n_jobs,
+        )
 
     def run(
         self,
         time: float,
         num_systems: int,
         cluster: Cluster,
+        config: ModelConfig,
         hybrid_switch: bool = True,
         seed: int | None = None,
         *,
         n_jobs: int = -1,
-        numerics: NumericalSettings | None = None,
     ) -> None:
-
         if not np.isfinite(time) or time < 0:
             raise ValueError("time must be >= 0")
         if num_systems <= 0:
-            raise ValueError("num_systems must be >= 0")
-        numerics = NumericalSettings() if numerics is None else numerics
+            raise ValueError("num_systems must be > 0")
 
         run_dir = self._allocate_new_run_dir()
         self.path = str(run_dir / "results.parquet")
@@ -122,10 +145,10 @@ class HJModel:
 
         seed_sequence = np.random.SeedSequence(seed)
         streams = seed_sequence.spawn(3)
-        initial_rng, encounter_rng, phase_rng = [
+        initial_rng, encounter_rng, phase_rng = (
             np.random.default_rng(s) for s in streams
-        ]
-        metadata = {
+        )
+        metadata: dict[str, Any] = {
             **runtime_metadata(),
             "time_myr": float(time),
             "num_systems": num_systems,
@@ -135,30 +158,27 @@ class HJModel:
             "random_stream_spawn_keys": [list(s.spawn_key) for s in streams],
             "bit_generator": type(encounter_rng.bit_generator).__name__,
             "cluster_type": type(cluster).__name__,
-            "cluster": vars(cluster),
-            "constants": {name: getattr(config, name) for name in config.__all__},
+            "cluster": cluster.to_dict(),
+            "config": config.to_dict(),
             "integrator": "ias15",
-            "ias15_epsilon": numerics.ias15_epsilon,
-            "ias15_adaptive_mode": 2,
-            "ias15_min_dt": 0.0,
-            "tidal_step_fraction": numerics.tidal_step_fraction,
-            "numerics": asdict(numerics),
+            "ias15_adaptive_mode": IAS15_ADAPTIVE_MODE,
+            "ias15_min_dt": IAS15_MIN_DT,
             "n_jobs": n_jobs,
             "status": "running",
         }
         metadata_path = run_dir / "metadata.json"
-        metadata_path.write_text(json.dumps(metadata, indent=2) + "\n")
+        _write_json_atomic(metadata_path, metadata)
         try:
-            state = sample_initial_conditions(num_systems, cluster, initial_rng)
+            state = sample_initial_conditions(num_systems, cluster, initial_rng, config)
             run_simulation(
                 state,
                 cluster,
                 float(time),
                 encounter_rng,
+                config,
                 hybrid_switch=hybrid_switch,
                 n_jobs=n_jobs,
                 phase_rng=phase_rng,
-                numerics=numerics,
             )
 
             r = cluster.radius(state.lagrange, float(time))
@@ -181,11 +201,11 @@ class HJModel:
             )
             pq.write_table(table, self.path, compression="snappy")
             metadata["status"] = "complete"
-            metadata_path.write_text(json.dumps(metadata, indent=2) + "\n")
+            _write_json_atomic(metadata_path, metadata)
         except Exception as exc:
             metadata["status"] = "failed"
             metadata["error"] = f"{type(exc).__name__}: {exc}"
-            metadata_path.write_text(json.dumps(metadata, indent=2) + "\n")
+            _write_json_atomic(metadata_path, metadata)
             raise
 
         self.invalidate_cache()

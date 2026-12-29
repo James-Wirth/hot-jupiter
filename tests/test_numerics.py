@@ -3,7 +3,8 @@ import json
 import numpy as np
 import pytest
 
-from hj import HJModel, NumericalSettings, Plummer, core, evolution
+from hj import HJModel, NumericalSettings, core, evolution
+from tests.conftest import make_test_cluster, make_test_model_config
 
 
 @pytest.mark.parametrize(
@@ -25,12 +26,14 @@ def test_invalid_numerical_settings_are_rejected(field, value):
 
 
 def test_impact_cutoff_changes_rate_and_encounter_distribution_together():
-    cluster = Plummer()
+    cluster = make_test_cluster()
+    cfg = make_test_model_config()
+    imf_params = core.imf_kernel_params(cfg.imf)
     variates = evolution._sample_encounter_variates(1, np.random.default_rng(42))
     times, impacts = [], []
     for cutoff in (37.5, 75.0):
         state = evolution.sample_initial_conditions(
-            1, cluster, np.random.default_rng(2)
+            1, cluster, np.random.default_rng(2), cfg
         )
         state.lagrange[:] = 0.2
         params = evolution._empty_encounter_params(1)
@@ -45,12 +48,14 @@ def test_impact_cutoff_changes_rate_and_encounter_distribution_together():
             state.stop_time,
             core.plummer_kernel_params(cluster),
             core.critical_radii(state.m1, state.m2),
-            12000.0,
+            10000.0,
             True,
             variates,
             params,
-            b_max=cutoff,
-            tidal_threshold=1e12,
+            imf_params,
+            step_params=core.step_kernel_params(
+                NumericalSettings(b_max=cutoff, tidal_threshold=1e12)
+            ),
         )
         assert params.needs_nbody[0]
         times.append(state.t[0])
@@ -86,9 +91,12 @@ def test_nbody_worker_receives_requested_numerics(monkeypatch):
 def test_population_tidal_refinement_improves_angular_momentum_conservation():
     errors = []
     for fraction in (0.05, 0.005):
-        cluster = Plummer()
+        cfg = make_test_model_config(
+            numerics=NumericalSettings(tidal_step_fraction=fraction)
+        )
+        cluster = make_test_cluster()
         state = evolution.sample_initial_conditions(
-            1, cluster, np.random.default_rng(1)
+            1, cluster, np.random.default_rng(1), cfg
         )
         state.e[:] = 0.98
         state.a[:] = 1.0
@@ -100,9 +108,9 @@ def test_population_tidal_refinement_improves_angular_momentum_conservation():
             cluster,
             100.0,
             np.random.default_rng(2),
+            cfg,
             hybrid_switch=False,
             n_jobs=1,
-            numerics=NumericalSettings(tidal_step_fraction=fraction),
         )
         errors.append(abs(state.a[0] * (1 - state.e[0] ** 2) / (1 - 0.98**2) - 1))
     assert errors[1] < errors[0] / 10
@@ -113,6 +121,13 @@ def test_population_metadata_records_custom_controls(tmp_path):
     numerics = NumericalSettings(
         encounter_xi=1e-6, tidal_step_fraction=0.01, b_max=100.0
     )
-    model.run(0.0, 4, Plummer(), seed=42, n_jobs=1, numerics=numerics)
+    model.run(
+        0.0,
+        4,
+        make_test_cluster(),
+        make_test_model_config(numerics=numerics),
+        seed=42,
+        n_jobs=1,
+    )
     metadata = json.loads((tmp_path / "custom/run_000/metadata.json").read_text())
-    assert NumericalSettings(**metadata["numerics"]) == numerics
+    assert NumericalSettings.from_dict(metadata["config"]["numerics"]) == numerics

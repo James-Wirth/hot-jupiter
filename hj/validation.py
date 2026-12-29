@@ -6,15 +6,30 @@ import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import perf_counter
+from typing import Any
 
 import numpy as np
 import pandas as pd
+import rebound
 from scipy.integrate import solve_ivp
 from scipy.stats import binomtest
 
 from hj import core
-from hj.config import ETA, R_P, XI, G
+from hj.config import NumericalSettings, PlanetConfig
+from hj.constants import G
 from hj.provenance import runtime_metadata
+
+__all__ = [
+    "Encounter",
+    "EncounterSettings",
+    "integrate_encounter",
+    "benchmark_encounters",
+    "encounter_convergence",
+    "summarize_convergence",
+    "main",
+]
+
+_DEFAULT_NUMERICS = NumericalSettings()
 
 
 @dataclass(frozen=True)
@@ -32,7 +47,7 @@ class Encounter:
     m3: float
     mean_anomaly_at_pericentre: float
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         values = asdict(self)
         values.pop("name")
         if not self.name or not all(math.isfinite(v) for v in values.values()):
@@ -44,7 +59,9 @@ class Encounter:
         if not 0 <= self.e < 1 or not 0 <= self.inc <= math.pi:
             raise ValueError("Require 0 <= eccentricity < 1 and 0 <= inclination <= pi")
 
-    def arguments(self):
+    def arguments(
+        self,
+    ) -> tuple[float, float, float, float, float, float, float, float, float, float]:
         return (
             self.v_infty,
             self.b,
@@ -61,22 +78,26 @@ class Encounter:
 
 @dataclass(frozen=True)
 class EncounterSettings:
-    xi: float = XI
-    epsilon: float = 1e-9
+    xi: float = _DEFAULT_NUMERICS.encounter_xi
+    epsilon: float = _DEFAULT_NUMERICS.ias15_epsilon
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not 0 < self.xi < 1 or not math.isfinite(self.epsilon) or self.epsilon <= 0:
             raise ValueError("Require 0 < xi < 1 and finite epsilon > 0")
 
 
-def _cartesian_state(sim):
+def _cartesian_state(
+    sim: rebound.Simulation,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     masses = np.array([p.m for p in sim.particles])
     positions = np.array([p.xyz for p in sim.particles])
     velocities = np.array([p.vxyz for p in sim.particles])
     return masses, positions, velocities
 
 
-def _invariants(masses, positions, velocities):
+def _invariants(
+    masses: np.ndarray, positions: np.ndarray, velocities: np.ndarray
+) -> tuple[float, float, np.ndarray, float]:
     kinetic = float(np.sum(masses[:, None] * velocities**2) / 2)
     potential = sum(
         -G * masses[i] * masses[j] / np.linalg.norm(positions[j] - positions[i])
@@ -88,14 +109,16 @@ def _invariants(masses, positions, velocities):
         kinetic + potential,
         kinetic + abs(potential),
         angular_momenta.sum(axis=0),
-        np.linalg.norm(angular_momenta, axis=1).sum(),
+        float(np.linalg.norm(angular_momenta, axis=1).sum()),
     )
 
 
-def _integrate_dop853(sim, duration, rtol, atol):
+def _integrate_dop853(
+    sim: rebound.Simulation, duration: float, rtol: float, atol: float
+) -> None:
     masses, positions, velocities = _cartesian_state(sim)
 
-    def derivative(time, state):
+    def derivative(time: float, state: np.ndarray) -> np.ndarray:
         positions = state[:9].reshape(3, 3)
         displacement = positions[None, :, :] - positions[:, None, :]
         distance_squared = np.sum(displacement**2, axis=2)
@@ -130,7 +153,8 @@ def integrate_encounter(
     integrator: str = "ias15",
     rtol: float = 1e-11,
     atol: float = 1e-13,
-) -> dict:
+    planet: PlanetConfig | None = None,
+) -> dict[str, Any]:
     settings = EncounterSettings() if settings is None else settings
     if integrator not in {"ias15", "dop853"}:
         raise ValueError("Integrator must be ias15 or dop853")
@@ -174,7 +198,8 @@ def integrate_encounter(
     )
     q = orbit.a * (1.0 - orbit.e)
     host_bound = orbit.a > 0 and orbit.e < 1
-    tidal_radius = ETA * R_P * (encounter.m1 / encounter.m2) ** (1.0 / 3.0)
+    pl = PlanetConfig() if planet is None else planet
+    tidal_radius = pl.eta * pl.radius * (encounter.m1 / encounter.m2) ** (1.0 / 3.0)
     endpoint_class = "ION" if not host_bound else "TD" if q < tidal_radius else "BOUND"
     return {
         **asdict(encounter),
@@ -236,7 +261,7 @@ def benchmark_encounters(seed: int = 42, phases: int = 2) -> list[Encounter]:
             float(rng.uniform(-math.pi, math.pi)),
         )
         for (name, speed, impact, eccentricity, semimajor), rng in zip(
-            regimes, generators
+            regimes, generators, strict=True
         )
         for phase in range(phases)
     ]
@@ -339,7 +364,7 @@ def summarize_convergence(
     return pd.DataFrame(rows)
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=42)

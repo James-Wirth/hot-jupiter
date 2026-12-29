@@ -2,33 +2,35 @@ import numpy as np
 import pytest
 
 from hj import core, evolution
-from hj.clusters import Plummer
-from hj.evolution import StopCode, run_simulation, sample_initial_conditions
-from hj.state import STOP_UNSET
+from hj.evolution import run_simulation, sample_initial_conditions
+from hj.state import STOP_UNSET, StopCode
+from tests.conftest import make_test_cluster, make_test_model_config
 
 
 @pytest.mark.parametrize("remaining_time", [0.0, 0.01])
 def test_tidal_evolution_stops_at_simulation_horizon(remaining_time):
-    cluster = Plummer()
-    state = sample_initial_conditions(1, cluster, np.random.default_rng(1))
+    cluster = make_test_cluster()
+    cfg = make_test_model_config()
+    state = sample_initial_conditions(1, cluster, np.random.default_rng(1), cfg)
     state.e[:] = 0.98
     state.a[:] = 1.0
     state.m1[:] = 0.5
     state.m2[:] = 0.001
     state.lagrange[:] = 0.99
-    state.t[:] = 12000.0 - remaining_time
+    state.t[:] = 10000.0 - remaining_time
 
     run_simulation(
         state,
         cluster,
-        time_total=12000.0,
+        time_total=10000.0,
         rng=np.random.default_rng(2),
+        config=cfg,
         hybrid_switch=False,
         n_jobs=1,
     )
 
-    assert state.t[0] == 12000.0
-    assert state.stop_time[0] == 12000.0
+    assert state.t[0] == 10000.0
+    assert state.stop_time[0] == 10000.0
     assert state.stop_code[0] == StopCode.NM
     assert 0.97999 < state.e[0] <= 0.98
     assert 0.9999 < state.a[0] <= 1.0
@@ -38,10 +40,11 @@ def test_tidal_evolution_stops_at_simulation_horizon(remaining_time):
 
 
 def test_sample_initial_conditions_reproducible():
-    cluster = Plummer()
+    cluster = make_test_cluster()
+    cfg = make_test_model_config()
     seed = 12345
-    s1 = sample_initial_conditions(16, cluster, np.random.default_rng(seed))
-    s2 = sample_initial_conditions(16, cluster, np.random.default_rng(seed))
+    s1 = sample_initial_conditions(16, cluster, np.random.default_rng(seed), cfg)
+    s2 = sample_initial_conditions(16, cluster, np.random.default_rng(seed), cfg)
     for col in ("e_init", "a_init", "m1", "m2", "lagrange", "e", "a"):
         np.testing.assert_array_equal(getattr(s1, col), getattr(s2, col))
     assert np.array_equal(s1.e, s1.e_init)
@@ -95,13 +98,15 @@ def test_sample_encounter_variates_preserves_rng_order():
 
 
 def test_run_simulation_terminates_all_systems():
-    cluster = Plummer()
-    state = sample_initial_conditions(64, cluster, np.random.default_rng(1))
+    cluster = make_test_cluster()
+    cfg = make_test_model_config()
+    state = sample_initial_conditions(64, cluster, np.random.default_rng(1), cfg)
     run_simulation(
         state,
         cluster,
         time_total=200.0,
         rng=np.random.default_rng(2),
+        config=cfg,
         hybrid_switch=False,
         n_jobs=1,
     )
@@ -110,13 +115,15 @@ def test_run_simulation_terminates_all_systems():
 
 
 def test_run_simulation_hybrid_mode_terminates():
-    cluster = Plummer()
-    state = sample_initial_conditions(16, cluster, np.random.default_rng(3))
+    cluster = make_test_cluster()
+    cfg = make_test_model_config()
+    state = sample_initial_conditions(16, cluster, np.random.default_rng(3), cfg)
     run_simulation(
         state,
         cluster,
         time_total=200.0,
         rng=np.random.default_rng(4),
+        config=cfg,
         hybrid_switch=True,
         n_jobs=1,
     )
@@ -125,25 +132,28 @@ def test_run_simulation_hybrid_mode_terminates():
 
 
 def test_run_simulation_deterministic_under_same_seed():
-    cluster = Plummer()
+    cluster = make_test_cluster()
+    cfg = make_test_model_config()
     seed = 7
 
-    s_a = sample_initial_conditions(64, cluster, np.random.default_rng(seed))
+    s_a = sample_initial_conditions(64, cluster, np.random.default_rng(seed), cfg)
     run_simulation(
         s_a,
         cluster,
         time_total=200.0,
         rng=np.random.default_rng(seed + 1),
+        config=cfg,
         hybrid_switch=False,
         n_jobs=1,
     )
 
-    s_b = sample_initial_conditions(64, cluster, np.random.default_rng(seed))
+    s_b = sample_initial_conditions(64, cluster, np.random.default_rng(seed), cfg)
     run_simulation(
         s_b,
         cluster,
         time_total=200.0,
         rng=np.random.default_rng(seed + 1),
+        config=cfg,
         hybrid_switch=False,
         n_jobs=1,
     )
@@ -163,22 +173,24 @@ def test_encounter_random_stream_is_independent_of_hybrid_branch(monkeypatch):
 
     monkeypatch.setattr(evolution, "_sample_encounter_variates", record)
     samples = []
+    cfg = make_test_model_config()
     for hybrid in (False, True):
         recorded.clear()
-        cluster = Plummer()
-        state = sample_initial_conditions(16, cluster, np.random.default_rng(3))
+        cluster = make_test_cluster()
+        state = sample_initial_conditions(16, cluster, np.random.default_rng(3), cfg)
         run_simulation(
             state,
             cluster,
             200.0,
             np.random.default_rng(4),
+            cfg,
             hybrid_switch=hybrid,
             n_jobs=1,
             phase_rng=np.random.default_rng(5),
         )
         samples.append(list(recorded))
     assert min(map(len, samples)) >= 2
-    for left, right in zip(*samples):
+    for left, right in zip(*samples, strict=False):
         np.testing.assert_array_equal(left, right)
 
 
@@ -190,7 +202,9 @@ def test_planetary_phase_is_indexed_by_system(monkeypatch):
         return 0.0, 0.0
 
     monkeypatch.setattr(core, "nbody_encounter_de", record)
-    state = sample_initial_conditions(4, Plummer(), np.random.default_rng(1))
+    state = sample_initial_conditions(
+        4, make_test_cluster(), np.random.default_rng(1), make_test_model_config()
+    )
     params = evolution._empty_encounter_params(4)
     for values in params[1:]:
         values.fill(1.0)

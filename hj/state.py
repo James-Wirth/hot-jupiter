@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntEnum
+from typing import Final
 
 import numpy as np
 
@@ -16,7 +17,7 @@ class StopCode(IntEnum):
     WJ = 4
 
 
-STOP_UNSET: int = -1
+STOP_UNSET: Final[int] = -1
 
 
 @dataclass(slots=True)
@@ -49,9 +50,3 @@ class State:
 
     def __len__(self) -> int:
         return self.e.shape[0]
-
-    def active_mask(self) -> np.ndarray:
-        return self.stop_code == STOP_UNSET
-
-    def any_active(self) -> bool:
-        return bool((self.stop_code == STOP_UNSET).any())

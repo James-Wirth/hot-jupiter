@@ -1,5 +1,6 @@
 data/
 figures/
+configs/local/
 
 __pycache__/
 *.py[cod]

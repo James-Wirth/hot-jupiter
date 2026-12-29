@@ -1,30 +1,36 @@
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
+from typing import Final
 
 import numpy as np
 from joblib import Parallel, delayed
 
 from hj import core, sampling
 from hj.clusters import Cluster, Plummer
-from hj.numerics import NumericalSettings
-from hj.state import STOP_UNSET, State, StopCode
+from hj.config import ModelConfig, NumericalSettings
+from hj.state import STOP_UNSET, State
 
-__all__ = ["StopCode", "run_simulation", "sample_initial_conditions"]
+__all__ = ["run_simulation", "sample_initial_conditions"]
 
-_NBODY_SERIAL_CUTOFF: int = 32
+_NBODY_SERIAL_CUTOFF: Final[int] = 8
 _MAX_STEPS: int = 1_000_000
+_DEFAULT_NUMERICS = NumericalSettings()
 
 
 def sample_initial_conditions(
-    n: int, cluster: Cluster, rng: np.random.Generator
+    n: int,
+    cluster: Cluster,
+    rng: np.random.Generator,
+    config: ModelConfig,
 ) -> State:
     state = State.empty(n)
     state.lagrange[:] = cluster.sample_lagrange(n_samples=n, t=0.0, rng=rng)
-    state.e_init[:] = sampling.sample_e_init(n, rng)
-    state.a_init[:] = sampling.sample_a_init(n, rng)
-    state.m1[:] = sampling.sample_m1(n, rng)
-    state.m2[:] = sampling.sample_m2(n, rng)
+    state.e_init[:] = sampling.sample_e_init(n, rng, config.population)
+    state.a_init[:] = sampling.sample_a_init(n, rng, config.population)
+    state.m1[:] = sampling.sample_m1(n, rng, config.imf)
+    state.m2[:] = sampling.sample_m2(n, rng, config.planet)
     state.e[:] = state.e_init
     state.a[:] = state.a_init
     return state
@@ -77,16 +83,14 @@ def _nbody_one(
 
 
 def _batch_nbody(
-    parallel: Parallel,
+    parallel: Parallel | None,
     idx: np.ndarray,
     state: State,
     encounter_params: core.EncounterParams,
     mean_anoms: np.ndarray,
-    numerics: NumericalSettings | None = None,
+    numerics: NumericalSettings = _DEFAULT_NUMERICS,
 ) -> tuple[np.ndarray, np.ndarray]:
-
     m = idx.size
-    numerics = NumericalSettings() if numerics is None else numerics
     args_list = [
         (
             float(encounter_params.v[i]),
@@ -104,7 +108,7 @@ def _batch_nbody(
         for i in idx
     ]
 
-    if m < _NBODY_SERIAL_CUTOFF:
+    if parallel is None or m < _NBODY_SERIAL_CUTOFF:
         results = [_nbody_one(args, numerics) for args in args_list]
     else:
         results = parallel(delayed(_nbody_one)(args, numerics) for args in args_list)
@@ -114,61 +118,141 @@ def _batch_nbody(
     return de, da
 
 
+def _evaluate_cluster_env(
+    cluster: Cluster,
+    lagrange: np.ndarray,
+    t: np.ndarray,
+    active_idx: np.ndarray,
+    n_tot_out: np.ndarray,
+    sigma_v_out: np.ndarray,
+) -> None:
+    active_l = lagrange[active_idx]
+    active_t = t[active_idx]
+    try:
+        r = cluster.radius(active_l, active_t)
+        env = cluster.local_environment(r, active_t)
+        n_tot_out[active_idx] = env.n_tot
+        sigma_v_out[active_idx] = env.sigma_v
+    except (TypeError, ValueError):
+        for i in active_idx:
+            idx_i = int(i)
+            ri = cluster.radius(float(lagrange[idx_i]), float(t[idx_i]))
+            env = cluster.local_environment(ri, float(t[idx_i]))
+            n_tot_out[idx_i] = float(env.n_tot)
+            sigma_v_out[idx_i] = float(env.sigma_v)
+
+
 def run_simulation(
     state: State,
-    cluster: Plummer,
+    cluster: Cluster,
     time_total: float,
     rng: np.random.Generator,
+    config: ModelConfig,
     hybrid_switch: bool = True,
     n_jobs: int = -1,
     *,
     phase_rng: np.random.Generator | None = None,
-    numerics: NumericalSettings | None = None,
 ) -> None:
-
     n = len(state)
-    numerics = NumericalSettings() if numerics is None else numerics
-    critical_radii = core.critical_radii(state.m1, state.m2)
-    plummer_static = core.plummer_kernel_params(cluster)
+    numerics = config.numerics
+    critical_radii = core.critical_radii(
+        state.m1, state.m2, config.planet, config.stopping
+    )
+    imf_params = core.imf_kernel_params(config.imf)
+    tidal_params = core.tidal_kernel_params(config.planet, config.stopping)
+    step_params = core.step_kernel_params(numerics)
+    circ_threshold = tidal_params.e_floor
+
+    is_plummer = isinstance(cluster, Plummer)
+    plummer_static = core.plummer_kernel_params(cluster) if is_plummer else None
+    n_tot_arr = None if is_plummer else np.empty(n, dtype=np.float64)
+    sigma_v_arr = None if is_plummer else np.empty(n, dtype=np.float64)
 
     encounter_params = _empty_encounter_params(n)
     if phase_rng is None:
         phase_rng = np.random.default_rng(rng.integers(0, 2**63))
 
-    with Parallel(n_jobs=n_jobs, backend="loky") as parallel:
-        for _step_idx in range(_MAX_STEPS):
-            if not (state.stop_code == STOP_UNSET).any():
+    active_idx = np.flatnonzero(state.stop_code == STOP_UNSET).astype(
+        np.int64, copy=False
+    )
+    n_active = int(active_idx.shape[0])
+    nbody_idx = np.empty(n, dtype=np.int64) if hybrid_switch else None
+
+    parallel_ctx = (
+        Parallel(n_jobs=n_jobs, backend="loky", batch_size=1)
+        if hybrid_switch and n_jobs != 1
+        else nullcontext(None)
+    )
+
+    with parallel_ctx as parallel:
+        for _ in range(_MAX_STEPS):
+            if n_active == 0:
                 break
 
-            encounter_params.needs_nbody.fill(False)
-
             encounter_variates = _sample_encounter_variates(n, rng)
-            mean_anoms = phase_rng.uniform(-math.pi, math.pi, size=n)
-
-            core.step(
-                e_arr=state.e,
-                a_arr=state.a,
-                m1_arr=state.m1,
-                m2_arr=state.m2,
-                lagrange_arr=state.lagrange,
-                t_arr=state.t,
-                stop_code_arr=state.stop_code,
-                stop_time_arr=state.stop_time,
-                plummer_static=plummer_static,
-                critical_radii=critical_radii,
-                time_total=time_total,
-                hybrid_switch=hybrid_switch,
-                encounter_variates=encounter_variates,
-                encounter_params=encounter_params,
-                tidal_step_fraction=numerics.tidal_step_fraction,
-                b_max=numerics.b_max,
-                tidal_threshold=numerics.tidal_threshold,
-                slow_threshold=numerics.slow_threshold,
+            mean_anoms = (
+                phase_rng.uniform(-math.pi, math.pi, size=n) if hybrid_switch else None
             )
 
+            if is_plummer:
+                core.step(
+                    e_arr=state.e,
+                    a_arr=state.a,
+                    m1_arr=state.m1,
+                    m2_arr=state.m2,
+                    lagrange_arr=state.lagrange,
+                    t_arr=state.t,
+                    stop_code_arr=state.stop_code,
+                    stop_time_arr=state.stop_time,
+                    plummer_static=plummer_static,
+                    critical_radii=critical_radii,
+                    time_total=time_total,
+                    hybrid_switch=hybrid_switch,
+                    encounter_variates=encounter_variates,
+                    encounter_params=encounter_params,
+                    imf_params=imf_params,
+                    tidal_params=tidal_params,
+                    step_params=step_params,
+                    active_idx=active_idx,
+                    n_active=n_active,
+                )
+            else:
+                _evaluate_cluster_env(
+                    cluster,
+                    state.lagrange,
+                    state.t,
+                    active_idx[:n_active],
+                    n_tot_arr,
+                    sigma_v_arr,
+                )
+                core.step_with_env(
+                    e_arr=state.e,
+                    a_arr=state.a,
+                    m1_arr=state.m1,
+                    m2_arr=state.m2,
+                    n_tot_arr=n_tot_arr,
+                    sigma_v_arr=sigma_v_arr,
+                    t_arr=state.t,
+                    stop_code_arr=state.stop_code,
+                    stop_time_arr=state.stop_time,
+                    critical_radii=critical_radii,
+                    time_total=time_total,
+                    hybrid_switch=hybrid_switch,
+                    encounter_variates=encounter_variates,
+                    encounter_params=encounter_params,
+                    imf_params=imf_params,
+                    tidal_params=tidal_params,
+                    step_params=step_params,
+                    active_idx=active_idx,
+                    n_active=n_active,
+                )
+
             if hybrid_switch:
-                idx = np.flatnonzero(encounter_params.needs_nbody)
-                if idx.size:
+                n_nbody = core.collect_nbody_indices(
+                    active_idx, n_active, encounter_params.needs_nbody, nbody_idx
+                )
+                if n_nbody:
+                    idx = nbody_idx[:n_nbody]
                     de, da = _batch_nbody(
                         parallel=parallel,
                         idx=idx,
@@ -188,10 +272,12 @@ def run_simulation(
                         stop_time_arr=state.stop_time,
                         critical_radii=critical_radii,
                         time_total=time_total,
+                        circ_threshold=circ_threshold,
                     )
+
+            n_active = core.compact_active(active_idx, n_active, state.stop_code)
         else:
-            survivors = state.stop_code == STOP_UNSET
-            if survivors.any():
+            if n_active > 0:
                 raise RuntimeError(
-                    f"Reached {_MAX_STEPS} steps with {int(survivors.sum())} active systems"
+                    f"Reached {_MAX_STEPS} steps with {n_active} active systems"
                 )

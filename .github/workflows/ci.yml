@@ -31,4 +31,4 @@ jobs:
 
       - name: Run tests with coverage
         run: |
-          pytest --cov=hjmodel --cov-report=term
+          pytest --cov=hj --cov-report=term

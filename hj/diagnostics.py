@@ -5,6 +5,8 @@ import pandas as pd
 
 from hj.state import StopCode
 
+__all__ = ["outcome_diagnostics"]
+
 
 def outcome_diagnostics(df: pd.DataFrame) -> pd.DataFrame:
     required = {"e", "a", "stop_code"}

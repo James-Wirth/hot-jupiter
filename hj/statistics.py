@@ -1,22 +1,33 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
-from scipy.stats import binomtest, t
+from numpy.typing import ArrayLike
+from scipy.stats import binomtest, norm, t
 
 from hj.state import StopCode
 
-_OUTCOMES = {code.name: code.value for code in StopCode}
+__all__ = [
+    "outcome_intervals",
+    "replicate_probabilities",
+    "replicate_intervals",
+    "paired_replicate_comparison",
+    "binomial_sample_size",
+    "paired_outcome_transitions",
+]
+
+_OUTCOMES: dict[str, int] = {code.name: code.value for code in StopCode}
 
 
-def _validate_confidence(confidence):
+def _validate_confidence(confidence: float) -> None:
     if not 0 < confidence < 1:
         raise ValueError("confidence must lie strictly between zero and one")
 
 
-def _validate_codes(stop_codes):
+def _validate_codes(stop_codes: ArrayLike) -> np.ndarray:
     codes = np.asarray(stop_codes)
     if codes.ndim != 1 or not np.isin(codes, list(_OUTCOMES.values())).all():
         raise ValueError(
@@ -26,7 +37,7 @@ def _validate_codes(stop_codes):
 
 
 def outcome_intervals(
-    stop_codes, confidence: float = 0.95, method: str = "wilson"
+    stop_codes: ArrayLike, confidence: float = 0.95, method: str = "wilson"
 ) -> pd.DataFrame:
     _validate_confidence(confidence)
     if method not in {"wilson", "exact"}:
@@ -73,7 +84,11 @@ def replicate_probabilities(
     return counts.div(counts.sum(axis=1), axis=0)
 
 
-def _mean_interval(values, confidence, bounds):
+def _mean_interval(
+    values: np.ndarray | Sequence[float],
+    confidence: float,
+    bounds: tuple[float, float],
+) -> tuple[float, float, float, float, str]:
     n = len(values)
     mean = float(np.mean(values))
     standard_error = float(np.std(values, ddof=1) / np.sqrt(n))
@@ -163,8 +178,6 @@ def paired_replicate_comparison(
 def binomial_sample_size(
     probability: float, relative_half_width: float = 0.05, confidence: float = 0.95
 ) -> int:
-    from scipy.stats import norm
-
     _validate_confidence(confidence)
     if (
         not 0 < probability < 1

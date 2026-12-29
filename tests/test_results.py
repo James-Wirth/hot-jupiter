@@ -1,8 +1,8 @@
 import pandas as pd
 import pytest
 
-from hj.evolution import StopCode
 from hj.results import STOPCODE_COLORS, Results
+from hj.state import StopCode
 
 
 def test_stopcode_colors_complete():
@@ -33,3 +33,9 @@ def test_filter_and_sample_frac_consistency():
     results = Results(df)
     filtered = results.filter_outcomes(include=["HJ"], sample_frac={"NM": 0.5})
     assert all(filtered["stop_code"].isin([StopCode.HJ.value, StopCode.NM.value]))
+
+
+def test_filter_outcomes_sample_frac_on_empty_dataframe():
+    empty = pd.DataFrame(columns=["r", "stop_code"])
+    filtered = Results(empty).filter_outcomes(sample_frac={"NM": 0.5})
+    assert filtered.empty

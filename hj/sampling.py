@@ -4,79 +4,104 @@ import math
 
 import numpy as np
 
-from hj.config import (
-    A_BR,
-    A_MAX,
-    A_MIN,
-    E_INIT_MAX,
-    E_INIT_RMS,
-    M_BR,
-    M_MIN,
-    s1,
-    s2,
-)
+from hj.config import IMFConfig, PlanetConfig, PopulationConfig
 
 __all__ = ["sample_e_init", "sample_a_init", "sample_m1", "sample_m2"]
 
-_E_TWO_SIGMA_SQ: float = 2.0 * E_INIT_RMS**2
-_E_F_MAX: float = 1.0 - math.exp(-(E_INIT_MAX**2) / (2.0 * E_INIT_RMS**2))
 
-_A_S1P1: float = s1 + 1.0
-_A_S2P1: float = s2 + 1.0
-_A_I1: float = (
-    math.log(A_BR / A_MIN) if s1 == -1 else (A_BR**_A_S1P1 - A_MIN**_A_S1P1) / _A_S1P1
-)
-_A_I2: float = (
-    A_BR ** (s1 - s2) * math.log(A_MAX / A_BR)
-    if s2 == -1
-    else A_BR ** (s1 - s2) * (A_MAX**_A_S2P1 - A_BR**_A_S2P1) / _A_S2P1
-)
-_A_PROB1: float = _A_I1 / (_A_I1 + _A_I2)
-
-_M1_MIN_POW: float = M_MIN**0.6
-_M1_RANGE: float = M_BR**0.6 - M_MIN**0.6
+def _sample_power_law(
+    u: np.ndarray, x_min: float, x_max: float, slope: float
+) -> np.ndarray:
+    p = slope + 1.0
+    if p == 0.0:
+        return x_min * (x_max / x_min) ** u
+    x_min_p = x_min**p
+    return (x_min_p + u * (x_max**p - x_min_p)) ** (1.0 / p)
 
 
-def sample_e_init(n: int, rng: np.random.Generator) -> np.ndarray:
-    """Truncated Rayleigh distribution in [0.05, E_INIT_MAX]."""
+def _sample_broken_power_law(
+    n: int,
+    rng: np.random.Generator,
+    x_min: float,
+    x_br: float,
+    x_max: float,
+    slope1: float,
+    slope2: float,
+) -> np.ndarray:
+    if x_br <= x_min:
+        return _sample_power_law(rng.random(n), x_min, x_max, slope2)
+    if x_br >= x_max:
+        return _sample_power_law(rng.random(n), x_min, x_max, slope1)
+
+    p1 = slope1 + 1.0
+    p2 = slope2 + 1.0
+    i1 = math.log(x_br / x_min) if p1 == 0.0 else (x_br**p1 - x_min**p1) / p1
+    i2 = (
+        x_br ** (slope1 - slope2) * math.log(x_max / x_br)
+        if p2 == 0.0
+        else x_br ** (slope1 - slope2) * (x_max**p2 - x_br**p2) / p2
+    )
+    prob1 = i1 / (i1 + i2)
+
+    u = rng.random(n)
+    v = rng.random(n)
+    in_low = u < prob1
+    low = _sample_power_law(v, x_min, x_br, slope1)
+    high = _sample_power_law(v, x_br, x_max, slope2)
+    return np.where(in_low, low, high)
+
+
+def sample_e_init(
+    n: int,
+    rng: np.random.Generator,
+    population: PopulationConfig | None = None,
+) -> np.ndarray:
+    pop = PopulationConfig() if population is None else population
+    two_sigma_sq = 2.0 * pop.e_init_rms**2
+    f_max = 1.0 - math.exp(-(pop.e_init_max**2) / two_sigma_sq)
+    e_min = pop.e_init_min
+
     out = np.empty(n, dtype=np.float64)
     filled = 0
     while filled < n:
         need = n - filled
         u = rng.random(int(need * 1.1) + 8)
-        cand = np.sqrt(_E_TWO_SIGMA_SQ * np.log(1.0 / (1.0 - u * _E_F_MAX)))
-        accepted = cand[cand >= 0.05]
+        cand = np.sqrt(two_sigma_sq * np.log(1.0 / (1.0 - u * f_max)))
+        accepted = cand[cand >= e_min]
         take = min(accepted.size, need)
         out[filled : filled + take] = accepted[:take]
         filled += take
     return out
 
 
-def sample_a_init(n: int, rng: np.random.Generator) -> np.ndarray:
-    """Broken power law in [A_MIN, A_MAX] (Fernandes 2019)."""
-    u = rng.random(n)
-    v = rng.random(n)
-    in_low = u < _A_PROB1
-
-    if s1 == -1:
-        low = A_MIN * (A_BR / A_MIN) ** v
-    else:
-        low = (A_MIN**_A_S1P1 + v * (A_BR**_A_S1P1 - A_MIN**_A_S1P1)) ** (1.0 / _A_S1P1)
-
-    if s2 == -1:
-        high = A_BR * (A_MAX / A_BR) ** v
-    else:
-        high = (A_BR**_A_S2P1 + v * (A_MAX**_A_S2P1 - A_BR**_A_S2P1)) ** (1.0 / _A_S2P1)
-
-    return np.where(in_low, low, high)
+def sample_a_init(
+    n: int,
+    rng: np.random.Generator,
+    population: PopulationConfig | None = None,
+) -> np.ndarray:
+    pop = PopulationConfig() if population is None else population
+    return _sample_broken_power_law(
+        n, rng, pop.a_min, pop.a_br, pop.a_max, pop.s1, pop.s2
+    )
 
 
-def sample_m1(n: int, rng: np.random.Generator) -> np.ndarray:
-    """Broken power-law stellar IMF."""
-    y = rng.random(n)
-    return (_M1_MIN_POW + y * _M1_RANGE) ** (1.0 / 0.6)
+def sample_m1(
+    n: int,
+    rng: np.random.Generator,
+    imf: IMFConfig,
+) -> np.ndarray:
+    m_upper = imf.effective_host_m_max
+    if m_upper <= imf.m_br:
+        return _sample_power_law(rng.random(n), imf.m_min, m_upper, imf.alpha1)
+    return _sample_broken_power_law(
+        n, rng, imf.m_min, imf.m_br, m_upper, imf.alpha1, imf.alpha2
+    )
 
 
-def sample_m2(n: int, rng: np.random.Generator) -> np.ndarray:
-    """Fixed Jupiter mass (1e-3 M_sun)."""
-    return np.full(n, 1.0e-3, dtype=np.float64)
+def sample_m2(
+    n: int,
+    rng: np.random.Generator,
+    planet: PlanetConfig | None = None,
+) -> np.ndarray:
+    pl = PlanetConfig() if planet is None else planet
+    return np.full(n, pl.mass, dtype=np.float64)

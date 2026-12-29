@@ -1,0 +1,66 @@
+# Generic example experiment configuration for hot-jupiter.
+# Copy this file to configs/local/<cluster>.toml (gitignored) and adjust
+# the parameters for your target cluster.
+
+[experiment]
+name = "example_cluster_hybrid"
+base_dir = "data"
+time_myr = 10000.0
+num_systems = 1000
+hybrid_switch = true
+seed = 42
+n_jobs = -1
+
+[cluster]
+type = "plummer"
+N0 = 1.0e6         # Initial number of stars
+R0 = 2.0           # Initial half-mass radius (pc)
+A = 5.0e-4         # Half-mass radius expansion coefficient (pc^(3/2) / Myr)
+M_avg = 0.6        # Mean stellar mass (M_sun)
+M0 = 8.0e5         # Initial total cluster mass (M_sun)
+M1 = 5.0e5         # Final total cluster mass at T_AGE (M_sun)
+T_AGE = 10000.0    # Mass evolution timescale (Myr)
+r_max = 100.0      # Maximum cluster radius sampled (pc)
+
+[imf]
+# Continuous broken power-law stellar IMF: dN/dm ~ m^alpha
+m_min = 0.08       # Minimum stellar mass (M_sun)
+m_br = 0.5         # Break mass (M_sun)
+m_max = 50.0       # Maximum perturber mass (M_sun)
+alpha1 = -1.3      # Lower-mass slope (m_min <= m <= m_br)
+alpha2 = -2.3      # Upper-mass slope (m_br <= m <= m_max)
+# host_m_max = 0.5 # Optional upper mass limit for planet-hosting stars (defaults to m_br)
+
+# The sections below are optional and default to the generic values shown.
+
+[population]
+# Initial cold-Jupiter semi-major axis (broken power law) and eccentricity (truncated Rayleigh)
+a_min = 1.0        # Minimum semi-major axis (au)
+a_br = 2.5         # Break semi-major axis (au)
+a_max = 30.0       # Maximum semi-major axis (au)
+s1 = 0.80          # Lower slope
+s2 = -1.83         # Upper slope
+e_init_rms = 0.33  # Rayleigh scale parameter
+e_init_min = 0.05  # Minimum initial eccentricity
+e_init_max = 0.6   # Maximum initial eccentricity
+
+[planet]
+mass = 1.0e-3      # Planet mass (M_sun)
+radius = 4.7e-4    # Planet radius (au)
+k_p = 0.25         # Planetary tidal Love number
+tau_p = 2.1e-14    # Planetary tidal lag time (Myr^-1)
+eta = 2.7          # Tidal disruption Roche factor
+
+[stopping]
+max_hj_period_days = 10.0         # Maximum orbital period for Hot Jupiters (days)
+max_wj_period_days = 100.0        # Maximum orbital period for Warm Jupiters (days)
+circularisation_threshold = 1.0e-3 # Eccentricity threshold for circularisation
+
+[numerics]
+encounter_xi = 1.0e-4         # Encounter integration truncation parameter
+ias15_epsilon = 1.0e-9        # REBOUND IAS15 tolerance
+tidal_step_fraction = 0.05    # Adaptive RK2 tidal step fraction
+tidal_threshold = 15.0        # Analytic validity tidal ratio (r_p / a)
+slow_threshold = 300.0        # Analytic validity slowness ratio (t_int / t_per)
+b_max = 75.0                  # Maximum impact parameter (au)
+phase_at_pericentre = false   # Anchor planetary mean anomaly at perturber pericentre

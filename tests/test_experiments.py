@@ -4,11 +4,14 @@ from dataclasses import replace
 import pandas as pd
 import pytest
 
-from hj import HJModel, NumericalSettings, Plummer, evolution
+from hj import HJModel, NumericalSettings, evolution
 from hj.experiments import run_paired_experiment
+from tests.conftest import make_test_cluster, make_test_model_config
 
 
 def run_study(path, **kwargs):
+    kwargs.setdefault("cluster", make_test_cluster())
+    kwargs.setdefault("config", make_test_model_config())
     return run_paired_experiment(
         path, num_replicates=2, num_systems=4, time_myr=0.0, seed=42, **kwargs
     )
@@ -49,7 +52,14 @@ def test_resume_can_extend_replicate_prefix(tmp_path):
     run_study(path)
     old = json.loads((path / "manifest.json").read_text())["replicate_seeds"]
     run_paired_experiment(
-        path, num_replicates=3, num_systems=4, time_myr=0.0, seed=42, resume=True
+        path,
+        cluster=make_test_cluster(),
+        config=make_test_model_config(),
+        num_replicates=3,
+        num_systems=4,
+        time_myr=0.0,
+        seed=42,
+        resume=True,
     )
     manifest = json.loads((path / "manifest.json").read_text())
     assert manifest["replicate_seeds"][:2] == old
@@ -98,7 +108,9 @@ def test_step_limit_failure_is_recorded_instead_of_counted_as_no_migration(
     monkeypatch.setattr(evolution, "_MAX_STEPS", 0)
     model = HJModel("failed", tmp_path)
     with pytest.raises(RuntimeError, match="active systems"):
-        model.run(100.0, 4, Plummer(), seed=42, n_jobs=1)
+        model.run(
+            100.0, 4, make_test_cluster(), make_test_model_config(), seed=42, n_jobs=1
+        )
     metadata = json.loads((tmp_path / "failed/run_000/metadata.json").read_text())
     assert metadata["status"] == "failed"
     assert model.df.empty
