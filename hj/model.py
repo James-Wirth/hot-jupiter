@@ -41,6 +41,7 @@ class HJModel:
         self.exp_path = self.base_dir / self.name
         self.exp_path.mkdir(parents=True, exist_ok=True)
 
+        self.experiment: ExperimentConfig | None = None
         self.path: str | None = None
         self._df: pd.DataFrame | None = None
         self._results_cached: Results | None = None
@@ -52,7 +53,13 @@ class HJModel:
 
     @classmethod
     def from_config(cls, experiment: ExperimentConfig) -> HJModel:
-        return cls(name=experiment.name, base_dir=experiment.base_dir)
+        model = cls(name=experiment.name, base_dir=experiment.base_dir)
+        model.experiment = experiment
+        return model
+
+    @classmethod
+    def from_toml(cls, path: Path | str) -> HJModel:
+        return cls.from_config(ExperimentConfig.from_toml(path))
 
     def _load_runs(self) -> pd.DataFrame:
         files = sorted(self.exp_path.glob("run_*/results.parquet"))
@@ -106,7 +113,10 @@ class HJModel:
         logger.info("Created new run directory: %s", run_dir)
         return run_dir
 
-    def run_config(self, experiment: ExperimentConfig) -> None:
+    def run_config(self, experiment: ExperimentConfig | None = None) -> None:
+        experiment = experiment or self.experiment
+        if experiment is None:
+            raise ValueError("No experiment config: use from_toml or from_config")
         self.run(
             time=experiment.time_myr,
             num_systems=experiment.num_systems,

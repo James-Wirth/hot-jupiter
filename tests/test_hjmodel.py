@@ -2,9 +2,15 @@ import json
 
 import numpy as np
 import pandas as pd
+import pytest
 
-from hj import HJModel, ModelConfig, StopCode
-from tests.conftest import make_test_cluster, make_test_model_config
+from hj import ExperimentConfig, HJModel, ModelConfig, StopCode
+from tests.conftest import (
+    make_test_cluster,
+    make_test_imf,
+    make_test_model_config,
+    make_test_plummer_config,
+)
 
 
 def test_caching_and_invalidation(tmp_path):
@@ -61,3 +67,30 @@ def test_run_records_replayable_provenance_and_system_ids(tmp_path):
         n_jobs=1,
     )
     pd.testing.assert_frame_equal(first.df, second.df)
+
+
+def test_from_toml_runs_its_own_config(tmp_path):
+    cfg = ExperimentConfig(
+        name="toml",
+        base_dir=tmp_path,
+        time_myr=0.0,
+        num_systems=8,
+        seed=42,
+        n_jobs=1,
+        cluster=make_test_plummer_config(),
+        imf=make_test_imf(),
+    )
+    path = tmp_path / "experiment.toml"
+    path.write_text(cfg.to_toml())
+    model = HJModel.from_toml(path)
+    assert model.experiment == cfg
+    assert model.exp_path == tmp_path / "toml"
+    model.run_config()
+    explicit = HJModel("explicit", tmp_path)
+    explicit.run_config(cfg)
+    pd.testing.assert_frame_equal(model.df, explicit.df)
+
+
+def test_run_config_requires_a_config(tmp_path):
+    with pytest.raises(ValueError, match="No experiment config"):
+        HJModel("empty", tmp_path).run_config()
