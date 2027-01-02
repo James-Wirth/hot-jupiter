@@ -53,9 +53,12 @@ class State:
     e_init: np.ndarray
     a_init: np.ndarray
     m1: np.ndarray
+    m1_final: np.ndarray
     m2: np.ndarray
     lagrange: np.ndarray
     t: np.ndarray
+    obliquity: np.ndarray
+    n_exchanges: np.ndarray
     stop_code: np.ndarray
     stop_time: np.ndarray
 
@@ -68,9 +71,12 @@ class State:
             e_init=np.empty(n, np.float64),
             a_init=np.empty(n, np.float64),
             m1=np.empty(n, np.float64),
+            m1_final=np.empty(n, np.float64),
             m2=np.empty(n, np.float64),
             lagrange=np.empty(n, np.float64),
             t=np.zeros(n, np.float64),
+            obliquity=np.zeros(n, np.float64),
+            n_exchanges=np.zeros(n, np.int32),
             stop_code=np.full(n, STOP_UNSET, np.int8),
             stop_time=np.zeros(n, np.float64),
         )

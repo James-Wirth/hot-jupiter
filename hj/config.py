@@ -15,6 +15,7 @@ __all__ = [
     "PopulationConfig",
     "PlanetConfig",
     "TidalConfig",
+    "EncounterConfig",
     "StoppingConfig",
     "NumericalSettings",
     "ModelConfig",
@@ -264,6 +265,66 @@ class TidalConfig(_Section):
 
 
 @dataclass(frozen=True)
+class EncounterConfig(_Section):
+    _section: ClassVar[str] = "encounters"
+
+    # Flux- and gravitational-focusing-weighted encounter rate & sampling
+    flux_weighted_sampling: bool = False
+    r_p_max_over_a: float = 25.0  # adaptive max pericentre r_{p,max} / a
+    r_p_max_floor_au: float = 10.0  # minimum r_{p,max} [au]
+    r_p_max_cap_au: float = 500.0  # maximum r_{p,max} [au]
+
+    # Planet exchange / capture onto perturber star
+    allow_exchange: bool = False
+
+    # 3D orbital orientation & stellar spin-orbit obliquity tracking
+    track_obliquity: bool = False
+
+    # Binary perturbers (2+2 scattering)
+    binary_fraction: float = 0.0
+    binary_a_min_au: float = 0.05
+    binary_a_max_au: float = 20.0
+    binary_q_min: float = 0.1
+
+    def __post_init__(self) -> None:
+        _check_fields(
+            self,
+            "encounters",
+            positive=(
+                "r_p_max_over_a",
+                "r_p_max_floor_au",
+                "r_p_max_cap_au",
+                "binary_a_min_au",
+                "binary_a_max_au",
+                "binary_q_min",
+            ),
+            nonnegative=("binary_fraction",),
+            bools=("flux_weighted_sampling", "allow_exchange", "track_obliquity"),
+        )
+        if self.r_p_max_floor_au > self.r_p_max_cap_au:
+            raise ValueError(
+                "Require encounters.r_p_max_floor_au <= encounters.r_p_max_cap_au"
+            )
+        if self.binary_fraction > 1.0:
+            raise ValueError("Require encounters.binary_fraction <= 1")
+        if self.binary_a_min_au > self.binary_a_max_au:
+            raise ValueError(
+                "Require encounters.binary_a_min_au <= encounters.binary_a_max_au"
+            )
+        if self.binary_q_min > 1.0:
+            raise ValueError("Require encounters.binary_q_min <= 1")
+
+    @property
+    def has_extended_encounters(self) -> bool:
+        return (
+            self.flux_weighted_sampling
+            or self.allow_exchange
+            or self.track_obliquity
+            or self.binary_fraction > 0.0
+        )
+
+
+@dataclass(frozen=True)
 class StoppingConfig(_Section):
     _section: ClassVar[str] = "stopping"
 
@@ -331,6 +392,7 @@ _MODEL_SECTIONS: dict[str, type[_Section]] = {
     "population": PopulationConfig,
     "planet": PlanetConfig,
     "tides": TidalConfig,
+    "encounters": EncounterConfig,
     "stopping": StoppingConfig,
     "numerics": NumericalSettings,
 }
@@ -353,6 +415,7 @@ class ModelConfig(_Section):
     stopping: StoppingConfig = field(default_factory=StoppingConfig)
     numerics: NumericalSettings = field(default_factory=NumericalSettings)
     tides: TidalConfig = field(default_factory=TidalConfig)
+    encounters: EncounterConfig = field(default_factory=EncounterConfig)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ModelConfig:

@@ -15,6 +15,7 @@ import numpy as np
 import rebound
 
 from hj.config import (
+    EncounterConfig,
     IMFConfig,
     ModelConfig,
     NumericalSettings,
@@ -41,6 +42,7 @@ __all__ = [
     "apply_tidal_exact",
     "apply_tidal_extended",
     "eval_encounter",
+    "eval_binary_encounter",
 ]
 
 logger = logging.getLogger(__name__)
@@ -52,6 +54,7 @@ _TRIED_LOAD = False
 
 _DP = ctypes.POINTER(ctypes.c_double)
 _I8P = ctypes.POINTER(ctypes.c_int8)
+_I32P = ctypes.POINTER(ctypes.c_int32)
 _U64P = ctypes.POINTER(ctypes.c_uint64)
 _I64P = ctypes.POINTER(ctypes.c_int64)
 _D = ctypes.c_double
@@ -69,7 +72,8 @@ _DEFAULT_NUMERICS = NumericalSettings()
 _DEFAULT_TIDES = TidalConfig()
 
 _FULL_SIM_ARGTYPES = [
-    *([_DP] * 7),
+    *([_DP] * 9),
+    _I32P,
     _I8P,
     _DP,
     _U64P,
@@ -82,6 +86,7 @@ _FULL_SIM_ARGTYPES = [
     _I,
     _I,
     *([_D] * 4),
+    _DP,
     _DP,
     _DP,
     _DP,
@@ -319,6 +324,14 @@ def _load_library() -> ctypes.CDLL | None:
             _DP,
         ]
         lib.hj_eval_encounter_c.restype = None
+
+        lib.hj_eval_binary_encounter_c.argtypes = [
+            *([_D] * 22),
+            _I,
+            _I,
+            _DP,
+        ]
+        lib.hj_eval_binary_encounter_c.restype = None
         _LIB = lib
     except OSError as exc:
         logger.warning("Failed to load C engine: %s", exc)
@@ -409,6 +422,49 @@ def _pack_tidal_vec(
     )
 
 
+def _imf_mean_mass(imf: IMFConfig) -> float:
+    def _pl_int(x0: float, x1: float, slope: float) -> float:
+        p = slope + 1.0
+        return math.log(x1 / x0) if p == 0.0 else (x1**p - x0**p) / p
+
+    z1 = _pl_int(imf.m_min, imf.m_br, imf.alpha1)
+    m1 = _pl_int(imf.m_min, imf.m_br, imf.alpha1 + 1.0)
+    if imf.m_br == imf.m_max:
+        return m1 / z1
+    scale = imf.m_br ** (imf.alpha1 - imf.alpha2)
+    z2 = scale * _pl_int(imf.m_br, imf.m_max, imf.alpha2)
+    m2 = scale * _pl_int(imf.m_br, imf.m_max, imf.alpha2 + 1.0)
+    return (m1 + m2) / (z1 + z2)
+
+
+def _pack_enc_vec(
+    imf: IMFConfig,
+    stopping: StoppingConfig,
+    enc: EncounterConfig,
+) -> np.ndarray:
+    m3_mean = _imf_mean_mass(imf) * (
+        1.0 + enc.binary_fraction * 0.5 * (1.0 + enc.binary_q_min)
+    )
+    return np.array(
+        [
+            float(int(enc.flux_weighted_sampling)),
+            enc.r_p_max_over_a,
+            enc.r_p_max_floor_au,
+            enc.r_p_max_cap_au,
+            m3_mean,
+            float(int(enc.allow_exchange)),
+            float(int(enc.track_obliquity)),
+            enc.binary_fraction,
+            enc.binary_a_min_au,
+            enc.binary_a_max_au,
+            enc.binary_q_min,
+            stopping.max_hj_period_yr,
+            stopping.max_wj_period_yr,
+        ],
+        dtype=np.float64,
+    )
+
+
 def run_full_simulation(
     state: State,
     cluster: Cluster,
@@ -450,9 +506,16 @@ def run_full_simulation(
         ) = _tabulate_cluster(cluster, state.lagrange, float(time_total))
         n_tot_ptr, sigma_v_ptr = dp(n_tot_grid), dp(sigma_v_grid)
 
-    num, pl, st, td = config.numerics, config.planet, config.stopping, config.tides
+    num, pl, st, td, ec = (
+        config.numerics,
+        config.planet,
+        config.stopping,
+        config.tides,
+        config.encounters,
+    )
     imf_vec = np.asarray(imf_kernel_params(config.imf), dtype=np.float64)
     tidal_vec = _pack_tidal_vec(pl, st, td)
+    enc_vec = _pack_enc_vec(config.imf, st, ec)
     r_td, r_hj, r_wj = (
         np.ascontiguousarray(arr, dtype=np.float64)
         for arr in critical_radii(state.m1, state.m2, pl, st)
@@ -466,9 +529,12 @@ def run_full_simulation(
         dp(state.a),
         dp(state.r_p),
         dp(state.m1),
+        dp(state.m1_final),
         dp(state.m2),
         dp(state.lagrange),
         dp(state.t),
+        dp(state.obliquity),
+        state.n_exchanges.ctypes.data_as(_I32P),
         state.stop_code.ctypes.data_as(_I8P),
         dp(state.stop_time),
         rng_state.ctypes.data_as(_U64P),
@@ -490,6 +556,7 @@ def run_full_simulation(
         sigma_v_ptr,
         dp(imf_vec),
         dp(tidal_vec),
+        dp(enc_vec),
         tbl.u_min,
         tbl.u_max,
         tbl.du,
@@ -644,7 +711,7 @@ def eval_encounter(
     r_p_eff = pl.radius if r_p is None else float(r_p)
     init18 = np.empty(18, dtype=np.float64) if need_state else None
     final18 = np.empty(18, dtype=np.float64) if (need_state and integrate) else None
-    scalars = np.empty(10, dtype=np.float64)
+    scalars = np.empty(12, dtype=np.float64)
     _require_lib().hj_eval_encounter_c(
         float(v_infty),
         float(b),
@@ -684,6 +751,75 @@ def eval_encounter(
         "final_e": float(scalars[7]),
         "final_a": float(scalars[8]),
         "perturber_bound": bool(scalars[9]),
+        "analytic_obliquity": float(scalars[10]),
+        "nbody_obliquity": float(scalars[11]),
         "init_state": init18,
         "final_state": final18,
+    }
+
+
+def eval_binary_encounter(
+    v_infty: float,
+    b: float,
+    lan: float,
+    inc: float,
+    aop: float,
+    e: float,
+    a: float,
+    m1: float,
+    m2: float,
+    m3a: float,
+    m3b: float,
+    a_bin: float,
+    e_bin: float,
+    lan_b: float = 0.0,
+    inc_b: float = 0.0,
+    aop_b: float = 0.0,
+    mean_anom_b: float = 0.0,
+    mean_anom: float = 0.0,
+    *,
+    xi: float = _DEFAULT_NUMERICS.encounter_xi,
+    epsilon: float = _DEFAULT_NUMERICS.ias15_epsilon,
+    tidal_threshold: float = _DEFAULT_NUMERICS.tidal_threshold,
+    slow_threshold: float = _DEFAULT_NUMERICS.slow_threshold,
+    phase_at_pericentre: bool = False,
+    allow_exchange: bool = False,
+) -> dict[str, Any]:
+    if not 0.0 < xi < 1.0 or not np.isfinite(epsilon) or epsilon <= 0.0:
+        raise ValueError("Require 0 < xi < 1 and finite epsilon > 0")
+    scalars = np.empty(6, dtype=np.float64)
+    _require_lib().hj_eval_binary_encounter_c(
+        float(v_infty),
+        float(b),
+        float(lan),
+        float(inc),
+        float(aop),
+        float(e),
+        float(a),
+        float(m1),
+        float(m2),
+        float(m3a),
+        float(m3b),
+        float(a_bin),
+        float(e_bin),
+        float(lan_b),
+        float(inc_b),
+        float(aop_b),
+        float(mean_anom_b),
+        float(mean_anom),
+        float(xi),
+        float(epsilon),
+        float(tidal_threshold),
+        float(slow_threshold),
+        int(phase_at_pericentre),
+        int(allow_exchange),
+        scalars.ctypes.data_as(_DP),
+    )
+    return {
+        "duration": float(scalars[0]),
+        "r_p": float(scalars[1]),
+        "final_e": float(scalars[2]),
+        "final_a": float(scalars[3]),
+        "exchanged": bool(scalars[4]),
+        "new_m1": float(scalars[5]),
     }

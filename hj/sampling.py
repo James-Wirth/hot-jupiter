@@ -114,6 +114,7 @@ def sample_initial_conditions(
     state.e_init[:] = sample_e_init(n, rng, config.population)
     state.a_init[:] = sample_a_init(n, rng, config.population)
     state.m1[:] = sample_m1(n, rng, config.imf)
+    state.m1_final[:] = state.m1
     state.m2[:] = sample_m2(n, rng, config.planet)
     state.e[:] = state.e_init
     state.a[:] = state.a_init

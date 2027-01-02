@@ -11,6 +11,8 @@
 #define HJ_SQRT_2 1.41421356237309504880
 #define HJ_ADJUSTED_GAMMA 3.21
 #define HJ_REFERENCE_B_MAX 75.0
+/* pi * sqrt(8/pi) * 1e12 / 206265^3  [au^-2, converts (r_p_max^2 * n_tot * sigma_rel) to Myr^-1] */
+#define HJ_RATE_COEFF_PER_AU2 (M_PI * 1.5957691216057308 * 1.0e12 / (206265.0 * 206265.0 * 206265.0))
 
 #define HJ_STOP_UNSET (-1)
 #define HJ_STOP_NM 0
@@ -66,13 +68,32 @@ typedef struct {
 } HJSimConfig;
 
 typedef struct {
+    int flux_weighted_sampling;
+    double r_p_max_over_a;
+    double r_p_max_floor_au;
+    double r_p_max_cap_au;
+    double m3_mean;
+    int allow_exchange;
+    int track_obliquity;
+    double binary_fraction;
+    double binary_a_min_au;
+    double binary_a_max_au;
+    double binary_q_min;
+    double max_hj_period_yr;
+    double max_wj_period_yr;
+} HJEncounterConfig;
+
+typedef struct {
     double* e_arr;
     double* a_arr;
     double* r_p_arr;
     const double* m1_arr;
+    double* m1_final_arr;
     const double* m2_arr;
     const double* lagrange_arr;
     double* t_arr;
+    double* obliquity_arr;
+    int32_t* n_exchanges_arr;
     int8_t* stop_code_arr;
     double* stop_time_arr;
     uint64_t* rng_state_arr;
@@ -88,6 +109,7 @@ typedef struct {
     HJIMFParams imf;
     HJTidalParams tidal;
     HJTidalTable table;
+    HJEncounterConfig enc;
     HJSimConfig cfg;
 } HJFullWorkerArgs;
 
@@ -149,6 +171,8 @@ static void* hj_full_worker_fn(void* arg) {
             : w->R_td_arr[i];
         double R_hj = w->R_hj_arr[i];
         double R_wj = w->R_wj_arr[i];
+        double sx = 0.0, sy = 0.0, sz = 1.0;
+        int32_t n_exchanges = w->n_exchanges_arr[i];
         uint64_t rng_s = w->rng_state_arr[i];
         uint64_t phase_s = w->phase_rng_state_arr[i];
         int code = HJ_STOP_UNSET;
@@ -156,7 +180,25 @@ static void* hj_full_worker_fn(void* arg) {
         for (int step = 0; step < w->cfg.max_steps; step++) {
             double n_tot, sigma_v;
             hj_cluster_env(&w->cluster, lag, t, &n_tot, &sigma_v);
-            double rate = HJ_ADJUSTED_GAMMA * n_tot * b_scale_sq * (sigma_v * HJ_SQRT_2);
+            double sigma_rel = sigma_v * HJ_SQRT_2;
+
+            double rate;
+            double r_p_max = 0.0;
+            double theta_foc = 0.0;
+            if (w->enc.flux_weighted_sampling) {
+                r_p_max = w->enc.r_p_max_over_a * a;
+                if (r_p_max < w->enc.r_p_max_floor_au) r_p_max = w->enc.r_p_max_floor_au;
+                else if (r_p_max > w->enc.r_p_max_cap_au) r_p_max = w->enc.r_p_max_cap_au;
+                double m_tot_mean = m1 + m2 + w->enc.m3_mean;
+                theta_foc = (sigma_rel > 0.0)
+                    ? (HJ_G * m_tot_mean / (r_p_max * sigma_rel * sigma_rel))
+                    : 0.0;
+                rate = HJ_RATE_COEFF_PER_AU2 * (r_p_max * r_p_max)
+                     * n_tot * sigma_rel * (1.0 + theta_foc);
+            } else {
+                rate = HJ_ADJUSTED_GAMMA * n_tot * b_scale_sq * sigma_rel;
+            }
+
             double wt = -log(hj_rand_u01(&rng_s)) / rate;
             double new_t = t + wt;
             if (new_t > w->cfg.time_total) {
@@ -184,55 +226,180 @@ static void* hj_full_worker_fn(void* arg) {
                 break;
             }
 
-            double sigma_rel = sigma_v * HJ_SQRT_2;
-            double nx, ny, nz, unused;
-            hj_rand_normal_pair(&rng_s, &nx, &ny);
-            hj_rand_normal_pair(&rng_s, &nz, &unused);
-            double v_inf = sqrt(nx * nx + ny * ny + nz * nz) * sigma_rel;
-            double b = w->cfg.b_max * sqrt(hj_rand_u01(&rng_s));
-            double lan = hj_rand_u01(&rng_s) * HJ_TWO_PI;
-            double aop = hj_rand_u01(&rng_s) * HJ_TWO_PI;
-            double inc = acos(1.0 - 2.0 * hj_rand_u01(&rng_s));
-            double m3 = hj_sample_m3(hj_rand_u01(&rng_s), &w->imf);
+            double v_inf, b, lan, aop, inc, m3;
+            int is_binary = 0;
+            double m3a = 0.0, m3b = 0.0, a_bin = 0.0, e_bin = 0.0;
+            double lan_b = 0.0, aop_b = 0.0, inc_b = 0.0, M_b = 0.0;
+
+            if (w->enc.flux_weighted_sampling) {
+                double u_mix = hj_rand_u01(&rng_s);
+                double s_v;
+                if (u_mix < theta_foc / (1.0 + theta_foc)) {
+                    s_v = -log(hj_rand_u01(&rng_s));
+                } else {
+                    s_v = -log(hj_rand_u01(&rng_s) * hj_rand_u01(&rng_s));
+                }
+                v_inf = sigma_rel * sqrt(2.0 * s_v);
+                lan = hj_rand_u01(&rng_s) * HJ_TWO_PI;
+                aop = hj_rand_u01(&rng_s) * HJ_TWO_PI;
+                inc = acos(1.0 - 2.0 * hj_rand_u01(&rng_s));
+                m3 = hj_sample_m3(hj_rand_u01(&rng_s), &w->imf);
+                if (w->enc.binary_fraction > 0.0 && hj_rand_u01(&rng_s) < w->enc.binary_fraction) {
+                    is_binary = 1;
+                    m3a = m3;
+                    double q_bin = w->enc.binary_q_min
+                                 + (1.0 - w->enc.binary_q_min) * hj_rand_u01(&rng_s);
+                    m3b = m3a * q_bin;
+                    m3 = m3a + m3b;
+                    a_bin = w->enc.binary_a_min_au
+                          * pow(w->enc.binary_a_max_au / w->enc.binary_a_min_au, hj_rand_u01(&rng_s));
+                    e_bin = 0.95 * sqrt(hj_rand_u01(&rng_s));
+                    lan_b = hj_rand_u01(&rng_s) * HJ_TWO_PI;
+                    aop_b = hj_rand_u01(&rng_s) * HJ_TWO_PI;
+                    inc_b = acos(1.0 - 2.0 * hj_rand_u01(&rng_s));
+                    M_b = (2.0 * hj_rand_u01(&rng_s) - 1.0) * M_PI;
+                }
+                double m_tot_cur = m1 + m2 + m3;
+                double b_max_eff = r_p_max * sqrt(
+                    1.0 + 2.0 * HJ_G * m_tot_cur / (r_p_max * v_inf * v_inf)
+                );
+                b = b_max_eff * sqrt(hj_rand_u01(&rng_s));
+            } else {
+                double nx, ny, nz, unused;
+                hj_rand_normal_pair(&rng_s, &nx, &ny);
+                hj_rand_normal_pair(&rng_s, &nz, &unused);
+                v_inf = sqrt(nx * nx + ny * ny + nz * nz) * sigma_rel;
+                b = w->cfg.b_max * sqrt(hj_rand_u01(&rng_s));
+                lan = hj_rand_u01(&rng_s) * HJ_TWO_PI;
+                aop = hj_rand_u01(&rng_s) * HJ_TWO_PI;
+                inc = acos(1.0 - 2.0 * hj_rand_u01(&rng_s));
+                m3 = hj_sample_m3(hj_rand_u01(&rng_s), &w->imf);
+                if (w->enc.binary_fraction > 0.0 && hj_rand_u01(&rng_s) < w->enc.binary_fraction) {
+                    is_binary = 1;
+                    m3a = m3;
+                    double q_bin = w->enc.binary_q_min
+                                 + (1.0 - w->enc.binary_q_min) * hj_rand_u01(&rng_s);
+                    m3b = m3a * q_bin;
+                    m3 = m3a + m3b;
+                    a_bin = w->enc.binary_a_min_au
+                          * pow(w->enc.binary_a_max_au / w->enc.binary_a_min_au, hj_rand_u01(&rng_s));
+                    e_bin = 0.95 * sqrt(hj_rand_u01(&rng_s));
+                    lan_b = hj_rand_u01(&rng_s) * HJ_TWO_PI;
+                    aop_b = hj_rand_u01(&rng_s) * HJ_TWO_PI;
+                    inc_b = acos(1.0 - 2.0 * hj_rand_u01(&rng_s));
+                    M_b = (2.0 * hj_rand_u01(&rng_s) - 1.0) * M_PI;
+                }
+            }
 
             HJEncounterKinematics k = hj_encounter_kinematics(
                 v_inf, b, a, m1, m2, m3, inv_cbrt_xi,
                 w->cfg.tidal_threshold, w->cfg.slow_threshold
             );
+            int analytic_ok = k.valid && (!is_binary || (k.r_p / a_bin > w->cfg.tidal_threshold));
 
-            if (k.valid || !w->cfg.hybrid_switch) {
+            if (analytic_ok || !w->cfg.hybrid_switch) {
+                if (w->enc.track_obliquity) {
+                    hj_analytic_quadrupole_tilt(
+                        e, a, m1, m2, m3, k.m_tot, k.e_pert, k.r_p,
+                        lan, inc, aop, &sx, &sy, &sz
+                    );
+                }
                 e += hj_analytic_encounter_de(
                     e, a, m1, m2, m3, k.m_tot, k.e_pert, k.r_p, lan, inc, aop
                 );
             } else {
                 double mean_anom = (2.0 * hj_rand_u01(&phase_s) - 1.0) * M_PI;
                 double de, da;
+                int exchanged = 0;
+                double new_m1 = m1;
                 hb.r_p = r_p;
-                hj_run_rebound_encounter(
-                    sim,
-                    &hb,
-                    k.a_pert,
-                    k.e_pert,
-                    k.theta_crit,
-                    k.half_t,
-                    lan,
-                    inc,
-                    aop,
-                    e,
-                    a,
-                    m1,
-                    m2,
-                    m3,
-                    mean_anom,
-                    R_td,
-                    w->cfg.epsilon,
-                    w->cfg.phase_at_pericentre,
-                    w->cfg.early_exit,
-                    &de,
-                    &da
-                );
+                if (is_binary && (k.r_p / a_bin <= w->cfg.tidal_threshold)) {
+                    hj_run_rebound_binary_encounter(
+                        sim,
+                        &hb,
+                        k.a_pert,
+                        k.e_pert,
+                        k.theta_crit,
+                        k.half_t,
+                        lan,
+                        inc,
+                        aop,
+                        e,
+                        a,
+                        m1,
+                        m2,
+                        m3a,
+                        m3b,
+                        a_bin,
+                        e_bin,
+                        lan_b,
+                        inc_b,
+                        aop_b,
+                        M_b,
+                        mean_anom,
+                        R_td,
+                        w->cfg.epsilon,
+                        w->cfg.phase_at_pericentre,
+                        w->cfg.early_exit,
+                        w->enc.allow_exchange,
+                        w->enc.track_obliquity,
+                        &sx,
+                        &sy,
+                        &sz,
+                        &de,
+                        &da,
+                        &exchanged,
+                        &new_m1
+                    );
+                } else {
+                    hj_run_rebound_encounter(
+                        sim,
+                        &hb,
+                        k.a_pert,
+                        k.e_pert,
+                        k.theta_crit,
+                        k.half_t,
+                        lan,
+                        inc,
+                        aop,
+                        e,
+                        a,
+                        m1,
+                        m2,
+                        m3,
+                        mean_anom,
+                        R_td,
+                        w->cfg.epsilon,
+                        w->cfg.phase_at_pericentre,
+                        w->cfg.early_exit,
+                        w->enc.allow_exchange,
+                        w->enc.track_obliquity,
+                        &sx,
+                        &sy,
+                        &sz,
+                        &de,
+                        &da,
+                        &exchanged,
+                        &new_m1
+                    );
+                }
                 e += de;
                 a += da;
+                if (exchanged) {
+                    m1 = new_m1;
+                    n_exchanges++;
+                    R_td = hj_r_td_from_rp(r_p, m1, m2, w->tidal.eta);
+                    double m12_new = m1 + m2;
+                    R_hj = cbrt(w->enc.max_hj_period_yr * w->enc.max_hj_period_yr * m12_new);
+                    R_wj = cbrt(w->enc.max_wj_period_yr * w->enc.max_wj_period_yr * m12_new);
+                    if (w->enc.track_obliquity) {
+                        sz = 1.0 - 2.0 * hj_rand_u01(&rng_s);
+                        double sin_t = sqrt(fmax(0.0, 1.0 - sz * sz));
+                        double phi_s = hj_rand_u01(&rng_s) * HJ_TWO_PI;
+                        sx = sin_t * cos(phi_s);
+                        sy = sin_t * sin(phi_s);
+                    }
+                }
             }
 
             code = hj_classify_stop(
@@ -248,6 +415,12 @@ static void* hj_full_worker_fn(void* arg) {
         w->e_arr[i] = e;
         w->a_arr[i] = a;
         w->r_p_arr[i] = r_p;
+        w->m1_final_arr[i] = m1;
+        if (w->enc.track_obliquity) {
+            double sz_c = sz < -1.0 ? -1.0 : (sz > 1.0 ? 1.0 : sz);
+            w->obliquity_arr[i] = acos(sz_c);
+        }
+        w->n_exchanges_arr[i] = n_exchanges;
         w->stop_code_arr[i] = (int8_t)code;
         w->stop_time_arr[i] = t;
         w->rng_state_arr[i] = rng_s;
@@ -283,14 +456,36 @@ static inline HJTidalParams hj_unpack_tidal_vec(const double* v) {
     return tp;
 }
 
+static inline HJEncounterConfig hj_unpack_enc_vec(const double* v) {
+    HJEncounterConfig ec = {
+        .flux_weighted_sampling = (int)v[0],
+        .r_p_max_over_a = v[1],
+        .r_p_max_floor_au = v[2],
+        .r_p_max_cap_au = v[3],
+        .m3_mean = v[4],
+        .allow_exchange = (int)v[5],
+        .track_obliquity = (int)v[6],
+        .binary_fraction = v[7],
+        .binary_a_min_au = v[8],
+        .binary_a_max_au = v[9],
+        .binary_q_min = v[10],
+        .max_hj_period_yr = v[11],
+        .max_wj_period_yr = v[12],
+    };
+    return ec;
+}
+
 void hj_run_full_simulation(
     double* e_arr,
     double* a_arr,
     double* r_p_arr,
     const double* m1_arr,
+    double* m1_final_arr,
     const double* m2_arr,
     const double* lagrange_arr,
     double* t_arr,
+    double* obliquity_arr,
+    int32_t* n_exchanges_arr,
     int8_t* stop_code_arr,
     double* stop_time_arr,
     uint64_t* rng_state_arr,
@@ -312,6 +507,7 @@ void hj_run_full_simulation(
     const double* tab_sigma_v_grid,
     const double* imf_vec,
     const double* tidal_vec,
+    const double* enc_vec,
     double u_min,
     double u_max,
     double du,
@@ -347,9 +543,12 @@ void hj_run_full_simulation(
         .a_arr = a_arr,
         .r_p_arr = r_p_arr,
         .m1_arr = m1_arr,
+        .m1_final_arr = m1_final_arr,
         .m2_arr = m2_arr,
         .lagrange_arr = lagrange_arr,
         .t_arr = t_arr,
+        .obliquity_arr = obliquity_arr,
+        .n_exchanges_arr = n_exchanges_arr,
         .stop_code_arr = stop_code_arr,
         .stop_time_arr = stop_time_arr,
         .rng_state_arr = rng_state_arr,
@@ -385,6 +584,7 @@ void hj_run_full_simulation(
         .table = {
             u_min, u_max, du, 1.0 / du, z_max, F_vals, Fp_vals, u_inv_guess, n_pts,
         },
+        .enc = hj_unpack_enc_vec(enc_vec),
         .cfg = {
             b_max, tidal_thresh, slow_thresh, xi, epsilon,
             phase_at_pericentre, early_exit, hybrid_switch,
@@ -540,10 +740,10 @@ void hj_eval_encounter_c(
     double* out_final18,
     double* out_scalars
 ) {
-    /* out_scalars[10]:
+    /* out_scalars[12]:
      * [0]=duration, [1]=base_duration, [2]=r_p, [3]=analytic_valid,
      * [4]=analytic_de, [5]=init_M, [6]=init_n, [7]=final_e, [8]=final_a,
-     * [9]=perturber_bound
+     * [9]=perturber_bound, [10]=analytic_obliquity, [11]=nbody_obliquity
      */
     HJEncounterKinematics k = hj_encounter_kinematics(
         v_inf, b, a, m1, m2, m3, 1.0 / cbrt(xi), tidal_threshold, slow_threshold
@@ -554,6 +754,12 @@ void hj_eval_encounter_c(
     double analytic_de = hj_analytic_encounter_de(
         e, a, m1, m2, m3, k_def.m_tot, k_def.e_pert, k_def.r_p, lan, inc, aop
     );
+    double asx = 0.0, asy = 0.0, asz = 1.0;
+    hj_analytic_quadrupole_tilt(
+        e, a, m1, m2, m3, k_def.m_tot, k_def.e_pert, k_def.r_p,
+        lan, inc, aop, &asx, &asy, &asz
+    );
+    double asz_c = asz < -1.0 ? -1.0 : (asz > 1.0 ? 1.0 : asz);
 
     out_scalars[0] = 2.0 * k.half_t;
     out_scalars[1] = 2.0 * k_def.half_t;
@@ -565,6 +771,8 @@ void hj_eval_encounter_c(
     out_scalars[7] = e;
     out_scalars[8] = a;
     out_scalars[9] = 0.0;
+    out_scalars[10] = acos(asz_c);
+    out_scalars[11] = 0.0;
 
     if (!out_init18 && !do_integrate) {
         return;
@@ -601,9 +809,71 @@ void hj_eval_encounter_c(
         struct reb_orbit other = reb_orbit_from_particle(
             HJ_G, sim->particles[1], sim->particles[2]
         );
+        double nsx = 0.0, nsy = 0.0, nsz = 1.0;
+        hj_project_spin_to_rebound_orbit(
+            &sim->particles[0], &sim->particles[1], &nsx, &nsy, &nsz
+        );
+        double nsz_c = nsz < -1.0 ? -1.0 : (nsz > 1.0 ? 1.0 : nsz);
         out_scalars[7] = orb1.e;
         out_scalars[8] = orb1.a;
         out_scalars[9] = (other.a > 0.0 && other.e < 1.0) ? 1.0 : 0.0;
+        out_scalars[11] = acos(nsz_c);
     }
     reb_simulation_free(sim);
+}
+
+void hj_eval_binary_encounter_c(
+    double v_inf,
+    double b,
+    double lan,
+    double inc,
+    double aop,
+    double e,
+    double a,
+    double m1,
+    double m2,
+    double m3a,
+    double m3b,
+    double a_bin,
+    double e_bin,
+    double lan_b,
+    double inc_b,
+    double aop_b,
+    double mean_anom_b,
+    double mean_anom,
+    double xi,
+    double epsilon,
+    double tidal_threshold,
+    double slow_threshold,
+    int phase_at_pericentre,
+    int allow_exchange,
+    double* out_scalars
+) {
+    /* out_scalars[6]: [0]=duration, [1]=r_p, [2]=final_e, [3]=final_a, [4]=exchanged, [5]=new_m1 */
+    double m3 = m3a + m3b;
+    HJEncounterKinematics k = hj_encounter_kinematics(
+        v_inf, b, a, m1, m2, m3, 1.0 / cbrt(xi), tidal_threshold, slow_threshold
+    );
+    struct reb_simulation* sim = reb_simulation_create();
+    sim->G = HJ_G;
+    sim->integrator = REB_INTEGRATOR_IAS15;
+    HJHeartbeatCtx hb = {0};
+    sim->extras = &hb;
+    double de = 0.0, da = 0.0, new_m1 = m1;
+    int exchanged = 0;
+    hj_run_rebound_binary_encounter(
+        sim, &hb, k.a_pert, k.e_pert, k.theta_crit, k.half_t,
+        lan, inc, aop, e, a, m1, m2, m3a, m3b,
+        a_bin, e_bin, lan_b, inc_b, aop_b, mean_anom_b,
+        mean_anom, 0.0, epsilon, phase_at_pericentre, 0,
+        allow_exchange, 0, NULL, NULL, NULL,
+        &de, &da, &exchanged, &new_m1
+    );
+    reb_simulation_free(sim);
+    out_scalars[0] = 2.0 * k.half_t;
+    out_scalars[1] = k.r_p;
+    out_scalars[2] = e + de;
+    out_scalars[3] = a + da;
+    out_scalars[4] = (double)exchanged;
+    out_scalars[5] = new_m1;
 }

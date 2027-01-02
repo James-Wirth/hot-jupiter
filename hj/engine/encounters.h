@@ -252,6 +252,153 @@ static inline double hj_analytic_encounter_de(
     return alpha * mass_fac * pow(a / r_p, 1.5) * (th1 * chi + (th2 + th3) * psi);
 }
 
+static inline void hj_analytic_quadrupole_tilt(
+    double e,
+    double a,
+    double m1,
+    double m2,
+    double m3,
+    double m_tot,
+    double e_pert,
+    double r_p,
+    double lan,
+    double inc,
+    double aop,
+    double* sx_io,
+    double* sy_io,
+    double* sz_io
+) {
+    double ome2 = 1.0 - e * e;
+    if (ome2 <= 1.0e-12 || r_p <= 0.0 || e_pert <= 1.0) {
+        return;
+    }
+    double cO = cos(lan), sO = sin(lan);
+    double cw = cos(aop), sw = sin(aop);
+    double ci = cos(inc), si = sin(inc);
+
+    /* Perturber pericentre (P) and in-plane normal (Q) unit vectors */
+    double Px = cO * cw - sO * sw * ci;
+    double Py = sO * cw + cO * sw * ci;
+    double Pz = sw * si;
+    double Qx = -cO * sw - sO * cw * ci;
+    double Qy = -sO * sw + cO * cw * ci;
+    double Qz = cw * si;
+
+    double th_inf = acos(-1.0 / e_pert);
+    double s = sqrt(e_pert * e_pert - 1.0);
+    double inv_ep2 = 1.0 / (e_pert * e_pert);
+    double Ip = th_inf + s * inv_ep2 * ((4.0 / 3.0) * e_pert * e_pert - (1.0 / 3.0));
+    double Iq = th_inf + s * inv_ep2 * (1.0 + (2.0 / 3.0) * s * s);
+
+    double Mzx = Ip * Pz * Px + Iq * Qz * Qx;
+    double Mzy = Ip * Pz * Py + Iq * Qz * Qy;
+
+    double Kh = 3.0 * (m3 / sqrt((m1 + m2) * m_tot))
+              * pow(a / r_p, 1.5)
+              * pow(1.0 + e_pert, -1.5)
+              / sqrt(ome2);
+
+    double dhx = Kh * (0.5 * ome2) * Mzy;
+    double dhy = -Kh * (0.5 * (1.0 + 4.0 * e * e)) * Mzx;
+
+    /* New unit orbital normal h1 = normalize(dhx, dhy, 1) */
+    double h_norm = sqrt(dhx * dhx + dhy * dhy + 1.0);
+    double hx = dhx / h_norm;
+    double hy = dhy / h_norm;
+    double hz = 1.0 / h_norm;
+
+    /* Orthonormalize e1 from e0 = (1, 0, 0) against h1 */
+    double ex = 1.0 - hx * hx;
+    double ey = -hx * hy;
+    double ez = -hx * hz;
+    double e_norm = sqrt(ex * ex + ey * ey + ez * ez);
+    if (e_norm < 1.0e-12) {
+        ex = 0.0; ey = 1.0 - hy * hy; ez = -hy * hz;
+        e_norm = sqrt(ex * ex + ey * ey + ez * ez);
+    }
+    ex /= e_norm; ey /= e_norm; ez /= e_norm;
+
+    /* q1 = h1 x e1 */
+    double qx = hy * ez - hz * ey;
+    double qy = hz * ex - hx * ez;
+    double qz = hx * ey - hy * ex;
+
+    double sx = *sx_io, sy = *sy_io, sz = *sz_io;
+    double nsx = sx * ex + sy * ey + sz * ez;
+    double nsy = sx * qx + sy * qy + sz * qz;
+    double nsz = sx * hx + sy * hy + sz * hz;
+    double sn = sqrt(nsx * nsx + nsy * nsy + nsz * nsz);
+    if (sn > 0.0) {
+        *sx_io = nsx / sn;
+        *sy_io = nsy / sn;
+        *sz_io = nsz / sn;
+    }
+}
+
+static inline void hj_project_spin_to_rebound_orbit(
+    const struct reb_particle* p_host,
+    const struct reb_particle* p_planet,
+    double* sx_io,
+    double* sy_io,
+    double* sz_io
+) {
+    double rx = p_planet->x - p_host->x;
+    double ry = p_planet->y - p_host->y;
+    double rz = p_planet->z - p_host->z;
+    double vx = p_planet->vx - p_host->vx;
+    double vy = p_planet->vy - p_host->vy;
+    double vz = p_planet->vz - p_host->vz;
+
+    double hx = ry * vz - rz * vy;
+    double hy = rz * vx - rx * vz;
+    double hz = rx * vy - ry * vx;
+    double h_norm = sqrt(hx * hx + hy * hy + hz * hz);
+    if (h_norm <= 0.0 || !isfinite(h_norm)) {
+        return;
+    }
+    double hux = hx / h_norm;
+    double huy = hy / h_norm;
+    double huz = hz / h_norm;
+
+    double r_norm = sqrt(rx * rx + ry * ry + rz * rz);
+    double mu = HJ_G * (p_host->m + p_planet->m);
+    double ex = (vy * hz - vz * hy) / mu - rx / r_norm;
+    double ey = (vz * hx - vx * hz) / mu - ry / r_norm;
+    double ez = (vx * hy - vy * hx) / mu - rz / r_norm;
+    double e_norm = sqrt(ex * ex + ey * ey + ez * ez);
+    double eux, euy, euz;
+    if (e_norm > 1.0e-10 && isfinite(e_norm)) {
+        eux = ex / e_norm;
+        euy = ey / e_norm;
+        euz = ez / e_norm;
+    } else {
+        /* Circular fallback: pick an orthonormal vector perpendicular to h */
+        double ax = (fabs(hux) < 0.9) ? 1.0 : 0.0;
+        double ay = (fabs(hux) < 0.9) ? 0.0 : 1.0;
+        double az = 0.0;
+        double dot = ax * hux + ay * huy + az * huz;
+        eux = ax - dot * hux;
+        euy = ay - dot * huy;
+        euz = az - dot * huz;
+        double en = sqrt(eux * eux + euy * euy + euz * euz);
+        eux /= en; euy /= en; euz /= en;
+    }
+    double qux = huy * euz - huz * euy;
+    double quy = huz * eux - hux * euz;
+    double quz = hux * euy - huy * eux;
+
+    double sx = *sx_io, sy = *sy_io, sz = *sz_io;
+    double nsx = sx * eux + sy * euy + sz * euz;
+    double nsy = sx * qux + sy * quy + sz * quz;
+    double nsz = sx * hux + sy * huy + sz * huz;
+    double sn = sqrt(nsx * nsx + nsy * nsy + nsz * nsz);
+    if (sn > 0.0) {
+        *sx_io = nsx / sn;
+        *sy_io = nsy / sn;
+        *sz_io = nsz / sn;
+    }
+}
+
 static inline void hj_setup_rebound_encounter(
     struct reb_simulation* sim,
     HJHeartbeatCtx* hb,
@@ -330,6 +477,144 @@ static inline void hj_setup_rebound_encounter(
     reb_simulation_move_to_com(sim);
 }
 
+static inline void hj_setup_rebound_binary_encounter(
+    struct reb_simulation* sim,
+    HJHeartbeatCtx* hb,
+    double a_pert,
+    double e_pert,
+    double theta_crit,
+    double half_t,
+    double lan,
+    double inc,
+    double aop,
+    double e,
+    double a,
+    double m1,
+    double m2,
+    double m3a,
+    double m3b,
+    double a_bin,
+    double e_bin,
+    double lan_b,
+    double inc_b,
+    double aop_b,
+    double mean_anom_b,
+    double mean_anom,
+    double r_td,
+    double epsilon,
+    int phase_at_pericentre,
+    int early_exit
+) {
+    double m3 = m3a + m3b;
+    hj_setup_rebound_encounter(
+        sim, hb, a_pert, e_pert, theta_crit, half_t,
+        lan, inc, aop, e, a, m1, m2, m3, mean_anom,
+        r_td, epsilon, phase_at_pericentre, early_exit
+    );
+
+    /* Replace single perturber p2 (at binary COM) with binary pair (p2, p3) */
+    struct reb_particle bcom = sim->particles[2];
+
+    struct reb_particle dummy_a = {0};
+    dummy_a.m = m3a;
+    double f_bin = hj_mean_to_true_anomaly(mean_anom_b, e_bin);
+    struct reb_particle rel = reb_particle_from_orbit(
+        HJ_G, dummy_a, m3b, a_bin, e_bin, inc_b, lan_b, aop_b, f_bin
+    );
+
+    double fa = m3b / m3;
+    double fb = m3a / m3;
+    struct reb_particle p2 = {0};
+    p2.m = m3a;
+    p2.x = bcom.x - fa * rel.x;
+    p2.y = bcom.y - fa * rel.y;
+    p2.z = bcom.z - fa * rel.z;
+    p2.vx = bcom.vx - fa * rel.vx;
+    p2.vy = bcom.vy - fa * rel.vy;
+    p2.vz = bcom.vz - fa * rel.vz;
+
+    struct reb_particle p3 = {0};
+    p3.m = m3b;
+    p3.x = bcom.x + fb * rel.x;
+    p3.y = bcom.y + fb * rel.y;
+    p3.z = bcom.z + fb * rel.z;
+    p3.vx = bcom.vx + fb * rel.vx;
+    p3.vy = bcom.vy + fb * rel.vy;
+    p3.vz = bcom.vz + fb * rel.vz;
+
+    sim->particles[2] = p2;
+    reb_simulation_add(sim, p3);
+    reb_simulation_move_to_com(sim);
+}
+
+static inline void hj_extract_encounter_outcome(
+    const struct reb_simulation* sim,
+    const HJHeartbeatCtx* hb,
+    double e,
+    double a,
+    double r_td,
+    int allow_exchange,
+    int track_obliquity,
+    double* sx_io,
+    double* sy_io,
+    double* sz_io,
+    double* out_de,
+    double* out_da,
+    int* out_exchanged,
+    double* out_new_m1
+) {
+    if (out_exchanged) *out_exchanged = 0;
+    if (out_new_m1) *out_new_m1 = sim->particles[0].m;
+
+    struct reb_orbit orb = reb_orbit_from_particle(
+        HJ_G, sim->particles[1], sim->particles[0]
+    );
+    if (hb && hb->hit_td) {
+        double q_now = orb.a * (1.0 - orb.e);
+        if (orb.e < 1.0 && (q_now >= r_td || !isfinite(q_now))) {
+            *out_de = (1.0 - 0.5 * r_td / a) - e;
+            *out_da = 0.0;
+            return;
+        }
+    }
+
+    int bound_to_host = isfinite(orb.e) && isfinite(orb.a) && orb.a > 0.0 && orb.e < 1.0;
+    if (!bound_to_host && allow_exchange && sim->N >= 3) {
+        int best_idx = -1;
+        double best_energy = 0.0;
+        struct reb_orbit best_orb = orb;
+        for (int idx = 2; idx < sim->N; idx++) {
+            struct reb_orbit cand = reb_orbit_from_particle(
+                HJ_G, sim->particles[1], sim->particles[idx]
+            );
+            if (isfinite(cand.e) && isfinite(cand.a) && cand.a > 0.0 && cand.e < 1.0) {
+                double energy = -HJ_G * (sim->particles[idx].m + sim->particles[1].m)
+                              / (2.0 * cand.a);
+                if (best_idx < 0 || energy < best_energy) {
+                    best_idx = idx;
+                    best_energy = energy;
+                    best_orb = cand;
+                }
+            }
+        }
+        if (best_idx >= 2) {
+            if (out_exchanged) *out_exchanged = 1;
+            if (out_new_m1) *out_new_m1 = sim->particles[best_idx].m;
+            *out_de = best_orb.e - e;
+            *out_da = best_orb.a - a;
+            return;
+        }
+    }
+
+    if (bound_to_host && track_obliquity && sx_io && sy_io && sz_io) {
+        hj_project_spin_to_rebound_orbit(
+            &sim->particles[0], &sim->particles[1], sx_io, sy_io, sz_io
+        );
+    }
+    *out_de = orb.e - e;
+    *out_da = orb.a - a;
+}
+
 static inline void hj_run_rebound_encounter(
     struct reb_simulation* sim,
     HJHeartbeatCtx* hb,
@@ -350,8 +635,15 @@ static inline void hj_run_rebound_encounter(
     double epsilon,
     int phase_at_pericentre,
     int early_exit,
+    int allow_exchange,
+    int track_obliquity,
+    double* sx_io,
+    double* sy_io,
+    double* sz_io,
     double* out_de,
-    double* out_da
+    double* out_da,
+    int* out_exchanged,
+    double* out_new_m1
 ) {
     hj_setup_rebound_encounter(
         sim, hb, a_pert, e_pert, theta_crit, half_t,
@@ -359,20 +651,60 @@ static inline void hj_run_rebound_encounter(
         r_td, epsilon, phase_at_pericentre, early_exit
     );
     reb_simulation_integrate(sim, 2.0 * half_t);
-
-    struct reb_orbit orb = reb_orbit_from_particle(
-        HJ_G, sim->particles[1], sim->particles[0]
+    hj_extract_encounter_outcome(
+        sim, hb, e, a, r_td, allow_exchange, track_obliquity,
+        sx_io, sy_io, sz_io, out_de, out_da, out_exchanged, out_new_m1
     );
-    if (hb && hb->hit_td) {
-        double q_now = orb.a * (1.0 - orb.e);
-        if (orb.e < 1.0 && (q_now >= r_td || !isfinite(q_now))) {
-            *out_de = (1.0 - 0.5 * r_td / a) - e;
-            *out_da = 0.0;
-            return;
-        }
-    }
-    *out_de = orb.e - e;
-    *out_da = orb.a - a;
+}
+
+static inline void hj_run_rebound_binary_encounter(
+    struct reb_simulation* sim,
+    HJHeartbeatCtx* hb,
+    double a_pert,
+    double e_pert,
+    double theta_crit,
+    double half_t,
+    double lan,
+    double inc,
+    double aop,
+    double e,
+    double a,
+    double m1,
+    double m2,
+    double m3a,
+    double m3b,
+    double a_bin,
+    double e_bin,
+    double lan_b,
+    double inc_b,
+    double aop_b,
+    double mean_anom_b,
+    double mean_anom,
+    double r_td,
+    double epsilon,
+    int phase_at_pericentre,
+    int early_exit,
+    int allow_exchange,
+    int track_obliquity,
+    double* sx_io,
+    double* sy_io,
+    double* sz_io,
+    double* out_de,
+    double* out_da,
+    int* out_exchanged,
+    double* out_new_m1
+) {
+    hj_setup_rebound_binary_encounter(
+        sim, hb, a_pert, e_pert, theta_crit, half_t,
+        lan, inc, aop, e, a, m1, m2, m3a, m3b,
+        a_bin, e_bin, lan_b, inc_b, aop_b, mean_anom_b,
+        mean_anom, r_td, epsilon, phase_at_pericentre, early_exit
+    );
+    reb_simulation_integrate(sim, 2.0 * half_t);
+    hj_extract_encounter_outcome(
+        sim, hb, e, a, r_td, allow_exchange, track_obliquity,
+        sx_io, sy_io, sz_io, out_de, out_da, out_exchanged, out_new_m1
+    );
 }
 
 #endif /* HJ_ENGINE_ENCOUNTERS_H */
