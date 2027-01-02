@@ -1,0 +1,113 @@
+# Physics Model & Extended Modules
+
+`hot-jupiter` evolves an ensemble of cold-Jupiter planetary systems in a dense stellar cluster over Gyr timescales. Each system experiences stochastic stellar flybys interleaved with tidal orbital evolution until it reaches a terminal outcome (`HJ`, `WJ`, `TD`, `ION`) or the cluster age (`NM`).
+
+All extended physics modules are **opt-in** via optional TOML sections (`[tides]`, `[encounters]`, `[evolution]`, `[architecture]`) and default to off, so baseline configurations (such as [configs/47_tuc.toml](../configs/47_tuc.toml)) run on the exact $O(1)$ equilibrium-tide path with zero overhead.
+
+---
+
+## Baseline Hybrid Model
+
+### Encounter Scheme
+Stellar flybys perturb the planetary eccentricity $e$ and semi-major axis $a$. In the tidal and slow regime ($r_p / a > \text{tidal\_threshold}$ and $t_{\text{int}} / t_{\text{per}} > \text{slow\_threshold}$), `hot-jupiter` evaluates the quadrupole secular eccentricity change analytically following [Heggie & Rasio (1996)](https://doi.org/10.1093/mnras/282.3.1064). Outside this validity domain, the engine switches automatically to a direct 3-body (or 4-body, for binaries or two-planet systems) N-body integration using the REBOUND IAS15 integrator via its C API.
+
+### Equilibrium Tides
+Between encounters, high-eccentricity orbits undergo constant-time-lag planetary equilibrium tides (Hut 1981). In the baseline model, orbital angular momentum $\alpha = a(1 - e^2)$ is conserved to machine precision via a precomputed cubic Hermite lookup table with Newton inversion.
+
+---
+
+## `[tides]` — Tidal & Dissipation Physics
+
+When any extended tidal mechanism is enabled, the engine switches from the $O(1)$ equilibrium-tide table to an adaptive Dormand–Prince 5(4) ODE solver in $(u, \ln a, R_p)$ where $u = \ln(e / \sqrt{1 - e^2})$.
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `chaotic_tides` | `false` | Diffusive/chaotic $l = m = 2$ $f$-mode tidal dissipation (Vick, Lai & Anderson 2019; Wu 2018) |
+| `fmode_omega_tilde` | `1.22` | Dimensionless $f$-mode frequency $\tilde{\omega}_f$ |
+| `fmode_overlap_q` | `0.56` | $f$-mode tidal overlap integral $Q_{22}$ |
+| `chaotic_threshold` | `1.0` | Mode phase-shift chaos threshold $\Delta\hat{P}$ |
+| `tidal_inflation` | `false` | Coupled tidal heating and Kelvin–Helmholtz cooling of planetary radius $R_p(t)$ (Rozner et al. 2022) |
+| `inflation_efficiency` | `0.1` | Fraction of dissipated tidal energy deposited into the planetary interior |
+| `cooling_time_myr` | `500.0` | Kelvin–Helmholtz cooling timescale (Myr) |
+| `binding_kappa` | `0.75` | Structural binding-energy factor |
+| `max_radius_factor` | `3.0` | Upper cap on $R_p / R_{p,0}$ |
+| `stellar_tides` | `false` | Host-star tidal dissipation driving post-circularisation inspiral (Goldreich & Soter 1966; Hut 1981) |
+| `stellar_q_prime` | `1e6` | Modified stellar tidal quality factor $Q'_*$ |
+| `stellar_radius_exp` | `0.8` | Main-sequence mass–radius exponent ($R_* \propto M_*^{\beta}$) |
+| `encounter_gr` | `false` | COM-conserving 1PN General Relativity inside REBOUND IAS15 encounters |
+| `encounter_tides` | `false` | 3D Hut (1981) tidal forces inside REBOUND IAS15 encounters |
+
+### Physical Details
+- **Chaotic $f$-mode tides (`chaotic_tides`):** Gas giants driven to extreme eccentricities ($q \lesssim 4\,R_{\text{td}}$) excite internal $l = m = 2$ $f$-mode oscillations whose phase randomizes across successive pericentre passages. Above the chaos threshold $\Delta\hat{P} \ge \text{chaotic\_threshold}$, orbital energy dissipates orders of magnitude faster than equilibrium tides, self-quenching back into equilibrium circularisation once $a$ shrinks.
+- **Tidal inflation (`tidal_inflation`):** Couples tidal energy deposition to Kelvin–Helmholtz cooling of $R_p(t)$. Inflation accelerates circularisation ($\propto R_p^5$) while simultaneously expanding the tidal disruption radius $R_{\text{td}}(R_p)$, introducing a physical competition between rapid migration and inflation-induced tidal disruption.
+- **Stellar tides (`stellar_tides`):** Tides raised on the host star continue to drain orbital angular momentum over Gyr timescales after a Hot Jupiter forms, driving ultra-short-period planets to inspiral past the Roche limit (`TD`) rather than halting at circularisation.
+- **In-encounter forces (`encounter_gr`, `encounter_tides`):** For close, slow flybys, adds COM-conserving 1PN relativistic precession and 3D Hut (1981) tidal dissipation directly as native C `additional_forces` during the REBOUND IAS15 integration.
+
+---
+
+## `[encounters]` — Encounter & Scattering Physics
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `flux_weighted_sampling` | `false` | Adaptive $r_{p,\max}(a)$ with exact velocity- and gravitational-focusing-weighted encounter rates |
+| `r_p_max_over_a` | `25.0` | Adaptive pericentre cutoff ratio $r_{p,\max} / a$ |
+| `r_p_max_floor_au` | `10.0` | Minimum $r_{p,\max}$ (au) |
+| `r_p_max_cap_au` | `500.0` | Maximum $r_{p,\max}$ (au) |
+| `allow_exchange` | `false` | Allow planet capture/exchange onto the perturbing star (`m1_final`, `n_exchanges`) |
+| `track_obliquity` | `false` | Evolve 3D spin–orbit obliquity $\psi$ across analytic tilts and N-body encounters |
+| `binary_fraction` | `0.0` | Fraction of perturbers modeled as stellar binaries (2+2 IAS15 scattering) |
+| `binary_a_min_au` | `0.05` | Minimum binary semi-major axis (au) |
+| `binary_a_max_au` | `20.0` | Maximum binary semi-major axis (au) |
+| `binary_q_min` | `0.1` | Minimum binary mass ratio $q = m_{3b} / m_{3a}$ |
+
+### Physical Details
+- **Flux-weighted sampling (`flux_weighted_sampling`):** Replaces the fixed-$b_{\max}$ unweighted Maxwellian draw with an adaptive pericentre cutoff $r_{p,\max}(a)$ and exact focusing-weighted encounter rates ($\Theta = G\bar{m}_{\text{tot}} / (r_{p,\max}\sigma_{\text{rel}}^2)$), sampling $v_\infty$ rejection-free from the exact two-component $\text{Gamma}(2)/\text{Exp}(1)$ flux mixture.
+- **Exchange & obliquity (`allow_exchange`, `track_obliquity`):** Close encounters can transfer a planet onto the passing star rather than ejecting it (`allow_exchange`), and tilt the planetary orbital plane relative to the host star's spin axis (`track_obliquity`), evolving the 3D spin–orbit obliquity $\psi$ across both analytic quadrupole tilts and direct N-body integrations.
+- **Binary perturbers (`binary_fraction > 0`):** Introduces stellar binary perturbers with log-uniform $a_{\text{bin}}$ and thermal $e_{\text{bin}}$ integrated via 2+2 IAS15 scattering, automatically falling back to the point-mass COM approximation whenever $r_p / a_{\text{bin}}$ exceeds `tidal_threshold`.
+
+---
+
+## `[evolution]` — Cluster Dynamics & Stellar Evolution
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `evolving_perturber_imf` | `false` | Time-dependent perturber masses via MS lifetimes and WD/NS/BH IFMR |
+| `ns_retention_fraction` | `0.1` | Cluster retention fraction for neutron stars after natal kicks |
+| `bh_retention_fraction` | `0.25` | Cluster retention fraction for black holes after natal kicks |
+| `radial_diffusion` | `false` | Two-body relaxation radial mixing and mass segregation in Lagrangian radius |
+| `relaxation_time_myr` | `3500.0` | Half-mass relaxation timescale (Myr) |
+| `mass_segregation_strength` | `0.5` | Mass-segregation drift coefficient |
+| `host_stellar_evolution` | `false` | Host RGB/AGB expansion (engulfment as `TD`) and adiabatic WD mass loss |
+| `rgb_max_radius_au` | `0.5` | Maximum RGB/AGB stellar radius (au) |
+
+### Physical Details
+- **Evolving perturber IMF (`evolving_perturber_imf`):** Maps zero-age main-sequence perturber draws through main-sequence lifetimes and a white dwarf / neutron star / black hole initial–final mass relation with configurable natal-kick retention fractions, eliminating unphysical late-time massive main-sequence flybys.
+- **Radial diffusion (`radial_diffusion`):** Mixes each planetary system radially via an exact discrete-time Ornstein–Uhlenbeck process in $\mathrm{logit}(L)$ on the relaxation timescale, with mass-segregation drift pulling heavier hosts toward the dense core and lighter hosts outward (`lagrange_final`).
+- **Host stellar evolution (`host_stellar_evolution`):** Tracks post-main-sequence RGB/AGB radius expansion—engulfing close planets as `TD`—followed by adiabatic envelope mass loss ($a \to a\,m_{1,\text{old}} / m_{1,\text{rem}}$) onto a compact remnant.
+- **Tabulated cluster profiles (`hj.TabulatedCluster`):** Beyond the analytic Plummer sphere (`hj.Plummer`), `TabulatedCluster` ingests arbitrary `(lagrange, t)` structural grids (e.g., from CMC or MOCCA snapshots) directly into the C engine.
+
+---
+
+## `[architecture]` — Planetary System Architecture
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `sample_planet_mass` | `false` | Draw planet masses from a power-law giant-planet mass function (Cumming et al. 2008) |
+| `mass_min_msun` | `3e-4` | Minimum planet mass ($M_\odot$, $\approx 0.3\,M_J$) |
+| `mass_max_msun` | `1e-2` | Maximum planet mass ($M_\odot$, $\approx 10\,M_J$) |
+| `mass_slope` | `-1.31` | Power-law slope $dN/dm_p \propto m_p^{\alpha}$ |
+| `mass_radius_relation` | `false` | Per-planet baseline radius $R_{p,0}(m_p) \propto m_p^{\gamma_R}$ (Chen & Kipping 2017) |
+| `radius_mass_exp` | `-0.04` | Mass–radius exponent $\gamma_R$ |
+| `photoevaporation` | `false` | External FUV disk truncation of initial $a$ as a function of initial cluster radius $r(t = 0)$ |
+| `evap_r_ref_pc` | `1.0` | Reference cluster radius (pc) |
+| `evap_a_trunc_ref_au` | `10.0` | Truncation semi-major axis at `evap_r_ref_pc` (au) |
+| `evap_trunc_power` | `0.5` | Radial scaling exponent for disk truncation |
+| `companion_fraction` | `0.0` | Fraction of systems initialized with an outer giant companion |
+| `companion_a_ratio_min` | `2.5` | Minimum outer-to-inner semi-major axis ratio $a_2 / a_1$ |
+| `companion_a_ratio_max` | `6.0` | Maximum outer-to-inner semi-major axis ratio $a_2 / a_1$ |
+| `scattering_orbits` | `200` | Integration duration (inner orbits) for triggered 3-body planet–planet scattering |
+| `enable_zlk` | `true` | Quadrupole von Zeipel–Lidov–Kozai secular excitation with 1PN GR quenching |
+
+### Physical Details
+- **Mass spectrum & photoevaporation (`sample_planet_mass`, `mass_radius_relation`, `photoevaporation`):** Draws giant-planet masses from a power-law distribution with mass-dependent baseline radii, and truncates the initial semi-major axis distribution near the cluster core to reflect early external FUV disk dispersal.
+- **Two-planet dynamics (`companion_fraction > 0`):** Initializes an outer giant companion, unlocking two dynamical amplifiers of high-eccentricity migration: 4-body flyby integrations (`star + 2 planets + perturber`) that can trigger Gladman (1993) Hill instability and immediate 3-body planet–planet scattering (`n_scatterings`, `companion_survived`), and flyby-tilted quadrupole von Zeipel–Lidov–Kozai (ZLK) secular eccentricity excitation with 1PN GR quenching (`enable_zlk`).

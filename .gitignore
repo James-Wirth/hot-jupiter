@@ -1,5 +1,6 @@
 data/
-docs/
+docs/*
+!docs/physics.md
 figures/
 configs/local/
 
