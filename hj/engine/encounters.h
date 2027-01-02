@@ -707,4 +707,367 @@ static inline void hj_run_rebound_binary_encounter(
     );
 }
 
+/* -------------------------------------------------------------------------
+ * Two-planet system dynamics:
+ *   - Gladman (1993) Hill stability check
+ *   - Quadrupole von Zeipel-Lidov-Kozai (ZLK) secular excitation (with 1PN GR quenching)
+ *   - 4-body (star + 2 planets + perturber) flyby integration
+ *   - 3-body (star + 2 planets) flyby-triggered planet-planet scattering
+ * ------------------------------------------------------------------------- */
+
+static inline int hj_hill_unstable(
+    double a1,
+    double e1,
+    double m2,
+    double a2,
+    double e2,
+    double mc,
+    double m1
+) {
+    if (a1 <= 0.0 || a2 <= 0.0 || e1 >= 1.0 || e2 >= 1.0) {
+        return 0;
+    }
+    if (a2 <= a1) {
+        return 1;
+    }
+    double r_hill = 0.5 * (a1 + a2) * cbrt((m2 + mc) / (3.0 * m1));
+    double q2 = a2 * (1.0 - e2);
+    double Q1 = a1 * (1.0 + e1);
+    return (q2 - Q1) < (3.4641016151377544 * r_hill);
+}
+
+static inline void hj_apply_zlk_secular(
+    double* e_io,
+    double a,
+    double m1,
+    double a_c,
+    double e_c,
+    double m_c,
+    double inc_mut,
+    double dt_myr
+) {
+    double e = *e_io;
+    if (dt_myr <= 0.0 || a <= 0.0 || a_c <= a || m_c <= 0.0 || e >= 1.0 || e_c >= 1.0) {
+        return;
+    }
+    double cos_i = cos(inc_mut);
+    double cos2_i = cos_i * cos_i;
+    if (cos2_i >= 0.6) {
+        return; /* Below Kozai-Lidov critical inclination (~39.23 deg) */
+    }
+    double e_max = sqrt(1.0 - (5.0 / 3.0) * cos2_i);
+    if (e_max <= e) {
+        return;
+    }
+    double ome_c2 = 1.0 - e_c * e_c;
+    if (ome_c2 <= 1.0e-8) {
+        return;
+    }
+    double ome_c_15 = pow(ome_c2, 1.5);
+
+    /* 1PN GR apsidal precession suppression parameter (Blaes et al. 2002; Naoz 2016) */
+    double eps_gr = 3.0 * HJ_G * m1 * m1 * (a_c * a_c * a_c) * ome_c_15
+                  / (HJ_C2_AU2_YR2 * (a * a * a * a) * m_c);
+    if (eps_gr >= 3.0) {
+        return;
+    }
+    double a_ratio = a_c / a;
+    double p_in_yr = sqrt(a * a * a / m1);
+    double tau_zlk_myr = 1.0e-6 * p_in_yr * (m1 / m_c)
+                       * (a_ratio * a_ratio * a_ratio) * ome_c_15;
+    if (tau_zlk_myr <= 0.0 || !isfinite(tau_zlk_myr)) {
+        return;
+    }
+    double frac = -expm1(-dt_myr / tau_zlk_myr);
+    double e_new = e + (e_max - e) * frac;
+    if (e_new > 0.999999) e_new = 0.999999;
+    *e_io = e_new;
+}
+
+static inline double hj_mutual_inclination(
+    const struct reb_particle* p0,
+    const struct reb_particle* p1,
+    const struct reb_particle* p2
+) {
+    double r1x = p1->x - p0->x, r1y = p1->y - p0->y, r1z = p1->z - p0->z;
+    double v1x = p1->vx - p0->vx, v1y = p1->vy - p0->vy, v1z = p1->vz - p0->vz;
+    double h1x = r1y * v1z - r1z * v1y;
+    double h1y = r1z * v1x - r1x * v1z;
+    double h1z = r1x * v1y - r1y * v1x;
+    double n1 = sqrt(h1x * h1x + h1y * h1y + h1z * h1z);
+
+    double r2x = p2->x - p0->x, r2y = p2->y - p0->y, r2z = p2->z - p0->z;
+    double v2x = p2->vx - p0->vx, v2y = p2->vy - p0->vy, v2z = p2->vz - p0->vz;
+    double h2x = r2y * v2z - r2z * v2y;
+    double h2y = r2z * v2x - r2x * v2z;
+    double h2z = r2x * v2y - r2y * v2x;
+    double n2 = sqrt(h2x * h2x + h2y * h2y + h2z * h2z);
+
+    if (n1 <= 0.0 || n2 <= 0.0) {
+        return 0.0;
+    }
+    double c = (h1x * h2x + h1y * h2y + h1z * h2z) / (n1 * n2);
+    if (c > 1.0) c = 1.0;
+    else if (c < -1.0) c = -1.0;
+    return acos(c);
+}
+
+static inline void hj_run_rebound_two_planet_encounter(
+    struct reb_simulation* sim,
+    HJHeartbeatCtx* hb,
+    double a_pert,
+    double e_pert,
+    double theta_crit,
+    double half_t,
+    double lan,
+    double inc,
+    double aop,
+    double e,
+    double a,
+    double m1,
+    double m2,
+    double m3,
+    double* comp_a_io,
+    double* comp_e_io,
+    double* comp_inc_io,
+    double comp_m,
+    double comp_lan,
+    double comp_aop,
+    double comp_M,
+    int* comp_active_io,
+    double mean_anom,
+    double r_td,
+    double epsilon,
+    int phase_at_pericentre,
+    int early_exit,
+    int allow_exchange,
+    int track_obliquity,
+    double* sx_io,
+    double* sy_io,
+    double* sz_io,
+    double* out_de,
+    double* out_da,
+    int* out_exchanged,
+    double* out_new_m1
+) {
+    if (phase_at_pericentre) {
+        mean_anom -= sqrt(HJ_G * (m1 + m2) / (a * a * a)) * half_t;
+    }
+    double f_phase = hj_mean_to_true_anomaly(mean_anom, e);
+    double f_comp = hj_mean_to_true_anomaly(comp_M, *comp_e_io);
+
+    reb_simulation_remove_all_particles(sim);
+    reb_simulation_reset_integrator(sim);
+    sim->t = 0.0;
+    sim->dt = 0.001;
+    sim->status = REB_STATUS_RUNNING;
+    sim->ri_ias15.epsilon = epsilon;
+    sim->ri_ias15.min_dt = 0.0;
+    sim->ri_ias15.adaptive_mode = 2;
+
+    if (hb) {
+        hb->r_td_sq = r_td * r_td;
+        hb->early_exit = early_exit;
+        hb->hit_td = 0;
+        if (hb->enable_gr || hb->enable_tides) {
+            sim->additional_forces = hj_encounter_additional_forces;
+            sim->force_is_velocity_dependent = 1;
+        } else {
+            sim->additional_forces = NULL;
+            sim->force_is_velocity_dependent = 0;
+        }
+    }
+
+    struct reb_particle p0 = {0};
+    p0.m = m1;
+    reb_simulation_add(sim, p0);
+
+    struct reb_particle p1 = reb_particle_from_orbit(
+        HJ_G, p0, m2, a, e, 0.0, 0.0, 0.0, f_phase
+    );
+    reb_simulation_add(sim, p1);
+
+    struct reb_particle p2 = reb_particle_from_orbit(
+        HJ_G, p0, comp_m, *comp_a_io, *comp_e_io, *comp_inc_io, comp_lan, comp_aop, f_comp
+    );
+    reb_simulation_add(sim, p2);
+
+    struct reb_particle com012 = {0};
+    double m012 = m1 + m2 + comp_m;
+    com012.m = m012;
+    com012.x = (m1 * p0.x + m2 * p1.x + comp_m * p2.x) / m012;
+    com012.y = (m1 * p0.y + m2 * p1.y + comp_m * p2.y) / m012;
+    com012.z = (m1 * p0.z + m2 * p1.z + comp_m * p2.z) / m012;
+    com012.vx = (m1 * p0.vx + m2 * p1.vx + comp_m * p2.vx) / m012;
+    com012.vy = (m1 * p0.vy + m2 * p1.vy + comp_m * p2.vy) / m012;
+    com012.vz = (m1 * p0.vz + m2 * p1.vz + comp_m * p2.vz) / m012;
+
+    struct reb_particle p3 = reb_particle_from_orbit(
+        HJ_G, com012, m3, a_pert, e_pert, inc, lan, aop, -theta_crit
+    );
+    reb_simulation_add(sim, p3);
+    reb_simulation_move_to_com(sim);
+
+    reb_simulation_integrate(sim, 2.0 * half_t);
+
+    /* Extract companion status around original host p0 */
+    struct reb_orbit orb_c = reb_orbit_from_particle(
+        HJ_G, sim->particles[2], sim->particles[0]
+    );
+    if (isfinite(orb_c.e) && isfinite(orb_c.a) && orb_c.a > 0.0 && orb_c.e < 1.0) {
+        *comp_a_io = orb_c.a;
+        *comp_e_io = orb_c.e;
+        *comp_inc_io = hj_mutual_inclination(
+            &sim->particles[0], &sim->particles[1], &sim->particles[2]
+        );
+    } else {
+        *comp_active_io = 0;
+    }
+
+    /* Extract inner planet outcome (check exchange onto p3 if enabled) */
+    if (out_exchanged) *out_exchanged = 0;
+    if (out_new_m1) *out_new_m1 = m1;
+    struct reb_orbit orb = reb_orbit_from_particle(
+        HJ_G, sim->particles[1], sim->particles[0]
+    );
+    if (hb && hb->hit_td) {
+        double q_now = orb.a * (1.0 - orb.e);
+        if (orb.e < 1.0 && (q_now >= r_td || !isfinite(q_now))) {
+            *out_de = (1.0 - 0.5 * r_td / a) - e;
+            *out_da = 0.0;
+            return;
+        }
+    }
+    int bound_to_host = isfinite(orb.e) && isfinite(orb.a) && orb.a > 0.0 && orb.e < 1.0;
+    if (!bound_to_host && allow_exchange) {
+        struct reb_orbit cand = reb_orbit_from_particle(
+            HJ_G, sim->particles[1], sim->particles[3]
+        );
+        if (isfinite(cand.e) && isfinite(cand.a) && cand.a > 0.0 && cand.e < 1.0) {
+            if (out_exchanged) *out_exchanged = 1;
+            if (out_new_m1) *out_new_m1 = sim->particles[3].m;
+            *comp_active_io = 0;
+            *out_de = cand.e - e;
+            *out_da = cand.a - a;
+            return;
+        }
+    }
+    if (bound_to_host && track_obliquity && sx_io && sy_io && sz_io) {
+        hj_project_spin_to_rebound_orbit(
+            &sim->particles[0], &sim->particles[1], sx_io, sy_io, sz_io
+        );
+    }
+    *out_de = orb.e - e;
+    *out_da = orb.a - a;
+}
+
+static inline void hj_run_planet_scattering(
+    struct reb_simulation* sim,
+    HJHeartbeatCtx* hb,
+    double* e_io,
+    double* a_io,
+    double m1,
+    double m2,
+    double* comp_a_io,
+    double* comp_e_io,
+    double* comp_inc_io,
+    double comp_m,
+    double comp_lan,
+    double comp_aop,
+    double comp_M,
+    double mean_anom,
+    int* comp_active_io,
+    double r_td,
+    double epsilon,
+    int early_exit,
+    int scattering_orbits,
+    int track_obliquity,
+    double* sx_io,
+    double* sy_io,
+    double* sz_io
+) {
+    double a = *a_io;
+    double e = *e_io;
+    if (a <= 0.0 || e >= 1.0 || !(*comp_active_io)) {
+        return;
+    }
+    double f_in = hj_mean_to_true_anomaly(mean_anom, e);
+    double f_c = hj_mean_to_true_anomaly(comp_M, *comp_e_io);
+
+    reb_simulation_remove_all_particles(sim);
+    reb_simulation_reset_integrator(sim);
+    sim->t = 0.0;
+    sim->dt = 0.001;
+    sim->status = REB_STATUS_RUNNING;
+    sim->ri_ias15.epsilon = epsilon;
+    sim->ri_ias15.min_dt = 0.0;
+    sim->ri_ias15.adaptive_mode = 2;
+
+    if (hb) {
+        hb->r_td_sq = r_td * r_td;
+        hb->early_exit = early_exit;
+        hb->hit_td = 0;
+        if (hb->enable_gr || hb->enable_tides) {
+            sim->additional_forces = hj_encounter_additional_forces;
+            sim->force_is_velocity_dependent = 1;
+        } else {
+            sim->additional_forces = NULL;
+            sim->force_is_velocity_dependent = 0;
+        }
+    }
+
+    struct reb_particle p0 = {0};
+    p0.m = m1;
+    reb_simulation_add(sim, p0);
+
+    struct reb_particle p1 = reb_particle_from_orbit(
+        HJ_G, p0, m2, a, e, 0.0, 0.0, 0.0, f_in
+    );
+    reb_simulation_add(sim, p1);
+
+    struct reb_particle p2 = reb_particle_from_orbit(
+        HJ_G, p0, comp_m, *comp_a_io, *comp_e_io, *comp_inc_io, comp_lan, comp_aop, f_c
+    );
+    reb_simulation_add(sim, p2);
+    reb_simulation_move_to_com(sim);
+
+    double p_in_yr = sqrt(a * a * a / (m1 + m2));
+    double t_scat = (double)scattering_orbits * p_in_yr;
+    reb_simulation_integrate(sim, t_scat);
+
+    struct reb_orbit orb1 = reb_orbit_from_particle(
+        HJ_G, sim->particles[1], sim->particles[0]
+    );
+    struct reb_orbit orb2 = reb_orbit_from_particle(
+        HJ_G, sim->particles[2], sim->particles[0]
+    );
+
+    if (hb && hb->hit_td) {
+        double q_now = orb1.a * (1.0 - orb1.e);
+        if (orb1.e < 1.0 && (q_now >= r_td || !isfinite(q_now))) {
+            *e_io = 1.0 - 0.5 * r_td / a;
+            return;
+        }
+    }
+
+    int bound1 = isfinite(orb1.e) && isfinite(orb1.a) && orb1.a > 0.0 && orb1.e < 1.0;
+    if (bound1 && track_obliquity && sx_io && sy_io && sz_io) {
+        hj_project_spin_to_rebound_orbit(
+            &sim->particles[0], &sim->particles[1], sx_io, sy_io, sz_io
+        );
+    }
+    *e_io = orb1.e;
+    *a_io = orb1.a;
+
+    if (isfinite(orb2.e) && isfinite(orb2.a) && orb2.a > 0.0 && orb2.e < 1.0) {
+        *comp_a_io = orb2.a;
+        *comp_e_io = orb2.e;
+        *comp_inc_io = hj_mutual_inclination(
+            &sim->particles[0], &sim->particles[1], &sim->particles[2]
+        );
+    } else {
+        *comp_active_io = 0;
+    }
+}
+
 #endif /* HJ_ENGINE_ENCOUNTERS_H */

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from hj.cluster import Cluster, LocalEnvironment, Plummer, TabulatedCluster
     from hj.config import (
+        ArchitectureConfig,
         EncounterConfig,
         EvolutionConfig,
         ExperimentConfig,
@@ -36,6 +37,7 @@ __all__ = [
     "TidalConfig",
     "EncounterConfig",
     "EvolutionConfig",
+    "ArchitectureConfig",
     "StoppingConfig",
     "NumericalSettings",
     "ModelConfig",
@@ -61,12 +63,12 @@ __all__ = [
 ]
 
 _EXPORTS: dict[str, str] = {
-    **dict.fromkeys(__all__[:11], "hj.config"),
-    **dict.fromkeys(__all__[11:15], "hj.cluster"),
-    **dict.fromkeys(__all__[15:18], "hj.types"),
-    **dict.fromkeys(__all__[18:23], "hj.runner"),
-    **dict.fromkeys(__all__[23:26], "hj.io"),
-    **dict.fromkeys(__all__[26:28], "hj.paired"),
+    **dict.fromkeys(__all__[:12], "hj.config"),
+    **dict.fromkeys(__all__[12:16], "hj.cluster"),
+    **dict.fromkeys(__all__[16:19], "hj.types"),
+    **dict.fromkeys(__all__[19:24], "hj.runner"),
+    **dict.fromkeys(__all__[24:27], "hj.io"),
+    **dict.fromkeys(__all__[27:29], "hj.paired"),
 }
 
 

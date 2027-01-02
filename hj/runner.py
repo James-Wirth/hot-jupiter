@@ -155,6 +155,8 @@ def _execute_prepared(
             "r_p": state.r_p,
             "obliquity": state.obliquity,
             "n_exchanges": state.n_exchanges,
+            "companion_survived": state.comp_active.astype(np.int32),
+            "n_scatterings": state.n_scatterings,
             "stop_code": state.stop_code.astype(np.int32),
             "stop_time": state.stop_time,
         }

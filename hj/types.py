@@ -60,6 +60,12 @@ class State:
     t: np.ndarray
     obliquity: np.ndarray
     n_exchanges: np.ndarray
+    comp_a: np.ndarray
+    comp_e: np.ndarray
+    comp_inc: np.ndarray
+    comp_m: np.ndarray
+    comp_active: np.ndarray
+    n_scatterings: np.ndarray
     stop_code: np.ndarray
     stop_time: np.ndarray
 
@@ -79,6 +85,12 @@ class State:
             t=np.zeros(n, np.float64),
             obliquity=np.zeros(n, np.float64),
             n_exchanges=np.zeros(n, np.int32),
+            comp_a=np.zeros(n, np.float64),
+            comp_e=np.zeros(n, np.float64),
+            comp_inc=np.zeros(n, np.float64),
+            comp_m=np.zeros(n, np.float64),
+            comp_active=np.zeros(n, np.int8),
+            n_scatterings=np.zeros(n, np.int32),
             stop_code=np.full(n, STOP_UNSET, np.int8),
             stop_time=np.zeros(n, np.float64),
         )

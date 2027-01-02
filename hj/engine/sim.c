@@ -97,9 +97,15 @@ typedef struct {
 } HJEvolutionConfig;
 
 typedef struct {
+    int scattering_orbits;
+    int enable_zlk;
+} HJArchConfig;
+
+typedef struct {
     double* e_arr;
     double* a_arr;
     double* r_p_arr;
+    const double* r_p0_arr;
     const double* m1_arr;
     double* m1_final_arr;
     const double* m2_arr;
@@ -108,6 +114,12 @@ typedef struct {
     double* t_arr;
     double* obliquity_arr;
     int32_t* n_exchanges_arr;
+    double* comp_a_arr;
+    double* comp_e_arr;
+    double* comp_inc_arr;
+    const double* comp_m_arr;
+    int8_t* comp_active_arr;
+    int32_t* n_scatterings_arr;
     int8_t* stop_code_arr;
     double* stop_time_arr;
     uint64_t* rng_state_arr;
@@ -125,6 +137,7 @@ typedef struct {
     HJTidalTable table;
     HJEncounterConfig enc;
     HJEvolutionConfig evo;
+    HJArchConfig arch;
     HJSimConfig cfg;
 } HJFullWorkerArgs;
 
@@ -204,18 +217,26 @@ static void* hj_full_worker_fn(void* arg) {
         double e = w->e_arr[i];
         double a = w->a_arr[i];
         double r_p = w->r_p_arr[i];
+        HJTidalParams local_tidal = w->tidal;
+        local_tidal.r_p0 = w->r_p0_arr[i];
         double m1 = w->m1_arr[i];
         double m1_zams = m1;
         int host_is_remnant = 0;
         double m2 = w->m2_arr[i];
         double lag = w->lagrange_arr[i];
-        double R_td = w->tidal.tidal_inflation
-            ? hj_r_td_from_rp(r_p, m1, m2, w->tidal.eta)
+        double R_td = local_tidal.tidal_inflation
+            ? hj_r_td_from_rp(r_p, m1, m2, local_tidal.eta)
             : w->R_td_arr[i];
         double R_hj = w->R_hj_arr[i];
         double R_wj = w->R_wj_arr[i];
         double sx = 0.0, sy = 0.0, sz = 1.0;
         int32_t n_exchanges = w->n_exchanges_arr[i];
+        double comp_a = w->comp_a_arr[i];
+        double comp_e = w->comp_e_arr[i];
+        double comp_inc = w->comp_inc_arr[i];
+        double comp_m = w->comp_m_arr[i];
+        int comp_active = (int)w->comp_active_arr[i];
+        int32_t n_scatterings = w->n_scatterings_arr[i];
         uint64_t rng_s = w->rng_state_arr[i];
         uint64_t phase_s = w->phase_rng_state_arr[i];
         int code = HJ_STOP_UNSET;
@@ -249,9 +270,15 @@ static void* hj_full_worker_fn(void* arg) {
                 new_t = w->cfg.time_total;
             }
 
+            if (comp_active && w->arch.enable_zlk && new_t > t) {
+                hj_apply_zlk_secular(
+                    &e, a, m1, comp_a, comp_e, comp_m, comp_inc, new_t - t
+                );
+            }
+
             int tidal_td = 0;
             double dt_used = hj_apply_tidal(
-                &e, &a, &r_p, m1, m2, new_t - t, &w->tidal, &w->table, &tidal_td
+                &e, &a, &r_p, m1, m2, new_t - t, &local_tidal, &w->table, &tidal_td
             );
             t = tidal_td ? (t + dt_used) : new_t;
             if (w->tidal.tidal_inflation) {
@@ -437,6 +464,48 @@ static void* hj_full_worker_fn(void* arg) {
                         &exchanged,
                         &new_m1
                     );
+                } else if (comp_active) {
+                    double comp_lan = hj_rand_u01(&phase_s) * HJ_TWO_PI;
+                    double comp_aop = hj_rand_u01(&phase_s) * HJ_TWO_PI;
+                    double comp_M = (2.0 * hj_rand_u01(&phase_s) - 1.0) * M_PI;
+                    hj_run_rebound_two_planet_encounter(
+                        sim,
+                        &hb,
+                        k.a_pert,
+                        k.e_pert,
+                        k.theta_crit,
+                        k.half_t,
+                        lan,
+                        inc,
+                        aop,
+                        e,
+                        a,
+                        m1,
+                        m2,
+                        m3,
+                        &comp_a,
+                        &comp_e,
+                        &comp_inc,
+                        comp_m,
+                        comp_lan,
+                        comp_aop,
+                        comp_M,
+                        &comp_active,
+                        mean_anom,
+                        R_td,
+                        w->cfg.epsilon,
+                        w->cfg.phase_at_pericentre,
+                        w->cfg.early_exit,
+                        w->enc.allow_exchange,
+                        w->enc.track_obliquity,
+                        &sx,
+                        &sy,
+                        &sz,
+                        &de,
+                        &da,
+                        &exchanged,
+                        &new_m1
+                    );
                 } else {
                     hj_run_rebound_encounter(
                         sim,
@@ -475,8 +544,9 @@ static void* hj_full_worker_fn(void* arg) {
                     m1 = new_m1;
                     m1_zams = new_m1;
                     host_is_remnant = 0;
+                    comp_active = 0;
                     n_exchanges++;
-                    R_td = hj_r_td_from_rp(r_p, m1, m2, w->tidal.eta);
+                    R_td = hj_r_td_from_rp(r_p, m1, m2, local_tidal.eta);
                     double m12_new = m1 + m2;
                     R_hj = cbrt(w->enc.max_hj_period_yr * w->enc.max_hj_period_yr * m12_new);
                     R_wj = cbrt(w->enc.max_wj_period_yr * w->enc.max_wj_period_yr * m12_new);
@@ -490,9 +560,28 @@ static void* hj_full_worker_fn(void* arg) {
                 }
             }
 
+            /* Flyby-triggered Hill instability -> 3-body planet-planet scattering */
+            if (comp_active && w->cfg.hybrid_switch && e < 1.0 && a > 0.0
+                && hj_hill_unstable(a, e, m2, comp_a, comp_e, comp_m, m1)) {
+                double s_lan = hj_rand_u01(&phase_s) * HJ_TWO_PI;
+                double s_aop = hj_rand_u01(&phase_s) * HJ_TWO_PI;
+                double s_Mc = (2.0 * hj_rand_u01(&phase_s) - 1.0) * M_PI;
+                double s_Min = (2.0 * hj_rand_u01(&phase_s) - 1.0) * M_PI;
+                hb.r_p = r_p;
+                hj_run_planet_scattering(
+                    sim, &hb, &e, &a, m1, m2,
+                    &comp_a, &comp_e, &comp_inc, comp_m,
+                    s_lan, s_aop, s_Mc, s_Min, &comp_active,
+                    R_td, w->cfg.epsilon, w->cfg.early_exit,
+                    w->arch.scattering_orbits, w->enc.track_obliquity,
+                    &sx, &sy, &sz
+                );
+                n_scatterings++;
+            }
+
             code = hj_classify_stop(
                 e, a, t, R_td, R_hj, R_wj, w->cfg.time_total,
-                w->tidal.e_floor, w->tidal.stellar_tides
+                local_tidal.e_floor, local_tidal.stellar_tides
             );
             if (code != HJ_STOP_UNSET) {
                 break;
@@ -510,6 +599,11 @@ static void* hj_full_worker_fn(void* arg) {
             w->obliquity_arr[i] = acos(sz_c);
         }
         w->n_exchanges_arr[i] = n_exchanges;
+        w->comp_a_arr[i] = comp_a;
+        w->comp_e_arr[i] = comp_e;
+        w->comp_inc_arr[i] = comp_inc;
+        w->comp_active_arr[i] = (int8_t)comp_active;
+        w->n_scatterings_arr[i] = n_scatterings;
         w->stop_code_arr[i] = (int8_t)code;
         w->stop_time_arr[i] = t;
         w->rng_state_arr[i] = rng_s;
@@ -584,6 +678,7 @@ void hj_run_full_simulation(
     double* e_arr,
     double* a_arr,
     double* r_p_arr,
+    const double* r_p0_arr,
     const double* m1_arr,
     double* m1_final_arr,
     const double* m2_arr,
@@ -592,6 +687,12 @@ void hj_run_full_simulation(
     double* t_arr,
     double* obliquity_arr,
     int32_t* n_exchanges_arr,
+    double* comp_a_arr,
+    double* comp_e_arr,
+    double* comp_inc_arr,
+    const double* comp_m_arr,
+    int8_t* comp_active_arr,
+    int32_t* n_scatterings_arr,
     int8_t* stop_code_arr,
     double* stop_time_arr,
     uint64_t* rng_state_arr,
@@ -633,6 +734,8 @@ void hj_run_full_simulation(
     int hybrid_switch,
     int encounter_gr,
     int encounter_tides,
+    int scattering_orbits,
+    int enable_zlk,
     double time_total,
     int max_steps,
     int n_threads
@@ -649,6 +752,7 @@ void hj_run_full_simulation(
         .e_arr = e_arr,
         .a_arr = a_arr,
         .r_p_arr = r_p_arr,
+        .r_p0_arr = r_p0_arr,
         .m1_arr = m1_arr,
         .m1_final_arr = m1_final_arr,
         .m2_arr = m2_arr,
@@ -657,6 +761,12 @@ void hj_run_full_simulation(
         .t_arr = t_arr,
         .obliquity_arr = obliquity_arr,
         .n_exchanges_arr = n_exchanges_arr,
+        .comp_a_arr = comp_a_arr,
+        .comp_e_arr = comp_e_arr,
+        .comp_inc_arr = comp_inc_arr,
+        .comp_m_arr = comp_m_arr,
+        .comp_active_arr = comp_active_arr,
+        .n_scatterings_arr = n_scatterings_arr,
         .stop_code_arr = stop_code_arr,
         .stop_time_arr = stop_time_arr,
         .rng_state_arr = rng_state_arr,
@@ -694,6 +804,7 @@ void hj_run_full_simulation(
         },
         .enc = hj_unpack_enc_vec(enc_vec),
         .evo = hj_unpack_evo_vec(evo_vec),
+        .arch = {scattering_orbits, enable_zlk},
         .cfg = {
             b_max, tidal_thresh, slow_thresh, xi, epsilon,
             phase_at_pericentre, early_exit, hybrid_switch,
@@ -740,6 +851,20 @@ double hj_sample_m3_c(double u, const double* imf_vec) {
 
 double hj_evolve_perturber_mass_c(double m_zams, double t_myr, int* out_kind) {
     return hj_evolve_perturber_mass(m_zams, t_myr, out_kind);
+}
+
+double hj_apply_zlk_c(
+    double e,
+    double a,
+    double m1,
+    double a_c,
+    double e_c,
+    double m_c,
+    double inc_mut,
+    double dt_myr
+) {
+    hj_apply_zlk_secular(&e, a, m1, a_c, e_c, m_c, inc_mut, dt_myr);
+    return e;
 }
 
 void hj_apply_tidal_c(

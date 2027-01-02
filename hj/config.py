@@ -17,6 +17,7 @@ __all__ = [
     "TidalConfig",
     "EncounterConfig",
     "EvolutionConfig",
+    "ArchitectureConfig",
     "StoppingConfig",
     "NumericalSettings",
     "ModelConfig",
@@ -374,6 +375,78 @@ class EvolutionConfig(_Section):
 
 
 @dataclass(frozen=True)
+class ArchitectureConfig(_Section):
+    _section: ClassVar[str] = "architecture"
+
+    # Giant-planet mass distribution & mass-radius relation (Cumming 2008; Chen & Kipping 2017)
+    sample_planet_mass: bool = False
+    mass_min_msun: float = 3.0e-4  # ~0.3 M_J
+    mass_max_msun: float = 1.0e-2  # ~10 M_J
+    mass_slope: float = -1.31
+    mass_radius_relation: bool = False
+    radius_mass_exp: float = -0.04  # R_p / R_p0 = (m2 / m_ref)^exp
+
+    # External FUV photoevaporation disk truncation as a function of initial cluster radius
+    photoevaporation: bool = False
+    evap_r_ref_pc: float = 1.0
+    evap_a_trunc_ref_au: float = 10.0
+    evap_trunc_power: float = 0.5
+
+    # Two-planet systems: flyby-triggered planet-planet scattering & secular ZLK
+    companion_fraction: float = 0.0
+    companion_a_ratio_min: float = 2.5
+    companion_a_ratio_max: float = 6.0
+    scattering_orbits: int = 200
+    enable_zlk: bool = True
+
+    def __post_init__(self) -> None:
+        _check_fields(
+            self,
+            "architecture",
+            positive=(
+                "mass_min_msun",
+                "mass_max_msun",
+                "evap_r_ref_pc",
+                "evap_a_trunc_ref_au",
+                "companion_a_ratio_min",
+                "companion_a_ratio_max",
+            ),
+            nonnegative=("evap_trunc_power", "companion_fraction"),
+            finite=("mass_slope", "radius_mass_exp"),
+            bools=(
+                "sample_planet_mass",
+                "mass_radius_relation",
+                "photoevaporation",
+                "enable_zlk",
+            ),
+        )
+        _check_int(
+            self.scattering_orbits, "architecture.scattering_orbits", min_value=1
+        )
+        if self.mass_min_msun >= self.mass_max_msun:
+            raise ValueError(
+                "Require architecture.mass_min_msun < architecture.mass_max_msun"
+            )
+        if self.companion_fraction > 1.0:
+            raise ValueError("Require architecture.companion_fraction <= 1")
+        if self.companion_a_ratio_min <= 1.0:
+            raise ValueError("Require architecture.companion_a_ratio_min > 1")
+        if self.companion_a_ratio_min > self.companion_a_ratio_max:
+            raise ValueError(
+                "Require architecture.companion_a_ratio_min <= architecture.companion_a_ratio_max"
+            )
+
+    @property
+    def has_extended_architecture(self) -> bool:
+        return (
+            self.sample_planet_mass
+            or self.mass_radius_relation
+            or self.photoevaporation
+            or self.companion_fraction > 0.0
+        )
+
+
+@dataclass(frozen=True)
 class StoppingConfig(_Section):
     _section: ClassVar[str] = "stopping"
 
@@ -443,6 +516,7 @@ _MODEL_SECTIONS: dict[str, type[_Section]] = {
     "tides": TidalConfig,
     "encounters": EncounterConfig,
     "evolution": EvolutionConfig,
+    "architecture": ArchitectureConfig,
     "stopping": StoppingConfig,
     "numerics": NumericalSettings,
 }
@@ -467,6 +541,7 @@ class ModelConfig(_Section):
     tides: TidalConfig = field(default_factory=TidalConfig)
     encounters: EncounterConfig = field(default_factory=EncounterConfig)
     evolution: EvolutionConfig = field(default_factory=EvolutionConfig)
+    architecture: ArchitectureConfig = field(default_factory=ArchitectureConfig)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ModelConfig:

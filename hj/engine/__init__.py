@@ -41,6 +41,7 @@ __all__ = [
     "solve_kepler",
     "sample_m3",
     "evolve_perturber_mass",
+    "apply_zlk_secular",
     "apply_tidal_exact",
     "apply_tidal_extended",
     "eval_encounter",
@@ -74,7 +75,10 @@ _DEFAULT_NUMERICS = NumericalSettings()
 _DEFAULT_TIDES = TidalConfig()
 
 _FULL_SIM_ARGTYPES = [
-    *([_DP] * 10),
+    *([_DP] * 11),
+    _I32P,
+    *([_DP] * 4),
+    _I8P,
     _I32P,
     _I8P,
     _DP,
@@ -98,7 +102,7 @@ _FULL_SIM_ARGTYPES = [
     *([_DP] * 3),
     _I,
     *([_D] * 5),
-    *([_I] * 5),
+    *([_I] * 7),
     _D,
     _I,
     _I,
@@ -300,6 +304,9 @@ def _load_library() -> ctypes.CDLL | None:
 
         lib.hj_evolve_perturber_mass_c.argtypes = [_D, _D, ctypes.POINTER(_I)]
         lib.hj_evolve_perturber_mass_c.restype = _D
+
+        lib.hj_apply_zlk_c.argtypes = [*([_D] * 8)]
+        lib.hj_apply_zlk_c.restype = _D
 
         lib.hj_apply_tidal_c.argtypes = [
             *([_D] * 13),
@@ -539,22 +546,28 @@ def run_full_simulation(
         ) = _tabulate_cluster(cluster, state.lagrange, float(time_total))
         n_tot_ptr, sigma_v_ptr = dp(n_tot_grid), dp(sigma_v_grid)
 
-    num, pl, st, td, ec, ev = (
+    num, pl, st, td, ec, ev, ar = (
         config.numerics,
         config.planet,
         config.stopping,
         config.tides,
         config.encounters,
         config.evolution,
+        config.architecture,
     )
     imf_vec = np.asarray(imf_kernel_params(config.imf), dtype=np.float64)
     tidal_vec = _pack_tidal_vec(pl, st, td)
     enc_vec = _pack_enc_vec(config.imf, st, ec)
     evo_vec = _pack_evo_vec(cluster, ev)
+    r_p0 = np.ascontiguousarray(state.r_p, dtype=np.float64).copy()
     r_td, r_hj, r_wj = (
         np.ascontiguousarray(arr, dtype=np.float64)
         for arr in critical_radii(state.m1, state.m2, pl, st)
     )
+    if ar.mass_radius_relation:
+        r_td = np.ascontiguousarray(
+            pl.eta * r_p0 * np.cbrt(state.m1 / state.m2), dtype=np.float64
+        )
     tbl = default_tidal_table()
     # Longest-Processing-Time-first ordering: densest core systems first
     order_idx = np.argsort(state.lagrange).astype(np.int64, copy=False)
@@ -563,6 +576,7 @@ def run_full_simulation(
         dp(state.e),
         dp(state.a),
         dp(state.r_p),
+        dp(r_p0),
         dp(state.m1),
         dp(state.m1_final),
         dp(state.m2),
@@ -571,6 +585,12 @@ def run_full_simulation(
         dp(state.t),
         dp(state.obliquity),
         state.n_exchanges.ctypes.data_as(_I32P),
+        dp(state.comp_a),
+        dp(state.comp_e),
+        dp(state.comp_inc),
+        dp(state.comp_m),
+        state.comp_active.ctypes.data_as(_I8P),
+        state.n_scatterings.ctypes.data_as(_I32P),
         state.stop_code.ctypes.data_as(_I8P),
         dp(state.stop_time),
         rng_state.ctypes.data_as(_U64P),
@@ -612,6 +632,8 @@ def run_full_simulation(
         int(hybrid_switch),
         int(td.encounter_gr),
         int(td.encounter_tides),
+        int(ar.scattering_orbits),
+        int(ar.enable_zlk),
         float(time_total),
         int(max_steps),
         _resolve_n_threads(n_jobs),
@@ -636,6 +658,30 @@ def evolve_perturber_mass(m_zams: float, t_myr: float) -> tuple[float, int]:
         )
     )
     return mass, int(kind.value)
+
+
+def apply_zlk_secular(
+    e: float,
+    a: float,
+    m1: float,
+    a_c: float,
+    e_c: float,
+    m_c: float,
+    inc_mut: float,
+    dt_myr: float,
+) -> float:
+    return float(
+        _require_lib().hj_apply_zlk_c(
+            float(e),
+            float(a),
+            float(m1),
+            float(a_c),
+            float(e_c),
+            float(m_c),
+            float(inc_mut),
+            float(dt_myr),
+        )
+    )
 
 
 def apply_tidal_exact(
