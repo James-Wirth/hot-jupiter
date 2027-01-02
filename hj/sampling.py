@@ -111,6 +111,7 @@ def sample_initial_conditions(
 ) -> State:
     state = State.empty(n, r_p=config.planet.radius)
     state.lagrange[:] = cluster.sample_lagrange(n_samples=n, t=0.0, rng=rng)
+    state.lagrange_final[:] = state.lagrange
     state.e_init[:] = sample_e_init(n, rng, config.population)
     state.a_init[:] = sample_a_init(n, rng, config.population)
     state.m1[:] = sample_m1(n, rng, config.imf)

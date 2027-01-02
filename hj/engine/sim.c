@@ -84,6 +84,19 @@ typedef struct {
 } HJEncounterConfig;
 
 typedef struct {
+    int evolving_perturber_imf;
+    double ns_retention_fraction;
+    double bh_retention_fraction;
+    int radial_diffusion;
+    double relaxation_time_myr;
+    double mass_segregation_strength;
+    double cluster_m_avg;
+    double lag_max;
+    int host_stellar_evolution;
+    double rgb_max_radius_au;
+} HJEvolutionConfig;
+
+typedef struct {
     double* e_arr;
     double* a_arr;
     double* r_p_arr;
@@ -91,6 +104,7 @@ typedef struct {
     double* m1_final_arr;
     const double* m2_arr;
     const double* lagrange_arr;
+    double* lagrange_final_arr;
     double* t_arr;
     double* obliquity_arr;
     int32_t* n_exchanges_arr;
@@ -110,8 +124,35 @@ typedef struct {
     HJTidalParams tidal;
     HJTidalTable table;
     HJEncounterConfig enc;
+    HJEvolutionConfig evo;
     HJSimConfig cfg;
 } HJFullWorkerArgs;
+
+static inline double hj_draw_perturber_mass(
+    uint64_t* rng_s,
+    const HJIMFParams* imf,
+    const HJEvolutionConfig* evo,
+    double t_myr
+) {
+    if (!evo->evolving_perturber_imf) {
+        return hj_sample_m3(hj_rand_u01(rng_s), imf);
+    }
+    double m_last = imf->m_min;
+    for (int attempt = 0; attempt < 16; attempt++) {
+        double m_zams = hj_sample_m3(hj_rand_u01(rng_s), imf);
+        int kind = 0;
+        double m_now = hj_evolve_perturber_mass(m_zams, t_myr, &kind);
+        m_last = m_now;
+        if (kind == 2 && hj_rand_u01(rng_s) > evo->ns_retention_fraction) {
+            continue;
+        }
+        if (kind == 3 && hj_rand_u01(rng_s) > evo->bh_retention_fraction) {
+            continue;
+        }
+        return m_now;
+    }
+    return m_last;
+}
 
 static void* hj_full_worker_fn(void* arg) {
     HJFullWorkerArgs* w = (HJFullWorkerArgs*)arg;
@@ -164,6 +205,8 @@ static void* hj_full_worker_fn(void* arg) {
         double a = w->a_arr[i];
         double r_p = w->r_p_arr[i];
         double m1 = w->m1_arr[i];
+        double m1_zams = m1;
+        int host_is_remnant = 0;
         double m2 = w->m2_arr[i];
         double lag = w->lagrange_arr[i];
         double R_td = w->tidal.tidal_inflation
@@ -200,6 +243,7 @@ static void* hj_full_worker_fn(void* arg) {
             }
 
             double wt = -log(hj_rand_u01(&rng_s)) / rate;
+            double t_prev = t;
             double new_t = t + wt;
             if (new_t > w->cfg.time_total) {
                 new_t = w->cfg.time_total;
@@ -212,6 +256,48 @@ static void* hj_full_worker_fn(void* arg) {
             t = tidal_td ? (t + dt_used) : new_t;
             if (w->tidal.tidal_inflation) {
                 R_td = hj_r_td_from_rp(r_p, m1, m2, w->tidal.eta);
+            }
+
+            if (w->evo.radial_diffusion && t > t_prev) {
+                double n_diff, unused_diff;
+                hj_rand_normal_pair(&rng_s, &n_diff, &unused_diff);
+                lag = hj_diffuse_lagrange(
+                    lag,
+                    t - t_prev,
+                    m1,
+                    w->evo.cluster_m_avg,
+                    w->evo.relaxation_time_myr,
+                    w->evo.mass_segregation_strength,
+                    w->evo.lag_max,
+                    n_diff
+                );
+            }
+
+            if (w->evo.host_stellar_evolution && !tidal_td) {
+                double m1_now, r_star_now, r_rgb_peak;
+                int is_rem_now = 0;
+                hj_host_star_state(
+                    m1_zams, t, w->tidal.stellar_radius_exp,
+                    w->evo.rgb_max_radius_au,
+                    &m1_now, &r_star_now, &r_rgb_peak, &is_rem_now
+                );
+                if (!host_is_remnant && is_rem_now) {
+                    /* Check peak RGB engulfment before adiabatic envelope loss */
+                    if (a * (1.0 - e) < r_rgb_peak) {
+                        code = HJ_STOP_TD;
+                        break;
+                    }
+                    a *= (m1 / m1_now);
+                    m1 = m1_now;
+                    host_is_remnant = 1;
+                    R_td = hj_r_td_from_rp(r_p, m1, m2, w->tidal.eta);
+                    double m12_rem = m1 + m2;
+                    R_hj = cbrt(w->enc.max_hj_period_yr * w->enc.max_hj_period_yr * m12_rem);
+                    R_wj = cbrt(w->enc.max_wj_period_yr * w->enc.max_wj_period_yr * m12_rem);
+                } else if (a * (1.0 - e) < r_star_now) {
+                    code = HJ_STOP_TD;
+                    break;
+                }
             }
 
             if (tidal_td) {
@@ -243,7 +329,7 @@ static void* hj_full_worker_fn(void* arg) {
                 lan = hj_rand_u01(&rng_s) * HJ_TWO_PI;
                 aop = hj_rand_u01(&rng_s) * HJ_TWO_PI;
                 inc = acos(1.0 - 2.0 * hj_rand_u01(&rng_s));
-                m3 = hj_sample_m3(hj_rand_u01(&rng_s), &w->imf);
+                m3 = hj_draw_perturber_mass(&rng_s, &w->imf, &w->evo, t);
                 if (w->enc.binary_fraction > 0.0 && hj_rand_u01(&rng_s) < w->enc.binary_fraction) {
                     is_binary = 1;
                     m3a = m3;
@@ -273,7 +359,7 @@ static void* hj_full_worker_fn(void* arg) {
                 lan = hj_rand_u01(&rng_s) * HJ_TWO_PI;
                 aop = hj_rand_u01(&rng_s) * HJ_TWO_PI;
                 inc = acos(1.0 - 2.0 * hj_rand_u01(&rng_s));
-                m3 = hj_sample_m3(hj_rand_u01(&rng_s), &w->imf);
+                m3 = hj_draw_perturber_mass(&rng_s, &w->imf, &w->evo, t);
                 if (w->enc.binary_fraction > 0.0 && hj_rand_u01(&rng_s) < w->enc.binary_fraction) {
                     is_binary = 1;
                     m3a = m3;
@@ -387,6 +473,8 @@ static void* hj_full_worker_fn(void* arg) {
                 a += da;
                 if (exchanged) {
                     m1 = new_m1;
+                    m1_zams = new_m1;
+                    host_is_remnant = 0;
                     n_exchanges++;
                     R_td = hj_r_td_from_rp(r_p, m1, m2, w->tidal.eta);
                     double m12_new = m1 + m2;
@@ -416,6 +504,7 @@ static void* hj_full_worker_fn(void* arg) {
         w->a_arr[i] = a;
         w->r_p_arr[i] = r_p;
         w->m1_final_arr[i] = m1;
+        w->lagrange_final_arr[i] = lag;
         if (w->enc.track_obliquity) {
             double sz_c = sz < -1.0 ? -1.0 : (sz > 1.0 ? 1.0 : sz);
             w->obliquity_arr[i] = acos(sz_c);
@@ -475,6 +564,22 @@ static inline HJEncounterConfig hj_unpack_enc_vec(const double* v) {
     return ec;
 }
 
+static inline HJEvolutionConfig hj_unpack_evo_vec(const double* v) {
+    HJEvolutionConfig ev = {
+        .evolving_perturber_imf = (int)v[0],
+        .ns_retention_fraction = v[1],
+        .bh_retention_fraction = v[2],
+        .radial_diffusion = (int)v[3],
+        .relaxation_time_myr = v[4],
+        .mass_segregation_strength = v[5],
+        .cluster_m_avg = v[6],
+        .lag_max = v[7],
+        .host_stellar_evolution = (int)v[8],
+        .rgb_max_radius_au = v[9],
+    };
+    return ev;
+}
+
 void hj_run_full_simulation(
     double* e_arr,
     double* a_arr,
@@ -483,6 +588,7 @@ void hj_run_full_simulation(
     double* m1_final_arr,
     const double* m2_arr,
     const double* lagrange_arr,
+    double* lagrange_final_arr,
     double* t_arr,
     double* obliquity_arr,
     int32_t* n_exchanges_arr,
@@ -508,6 +614,7 @@ void hj_run_full_simulation(
     const double* imf_vec,
     const double* tidal_vec,
     const double* enc_vec,
+    const double* evo_vec,
     double u_min,
     double u_max,
     double du,
@@ -546,6 +653,7 @@ void hj_run_full_simulation(
         .m1_final_arr = m1_final_arr,
         .m2_arr = m2_arr,
         .lagrange_arr = lagrange_arr,
+        .lagrange_final_arr = lagrange_final_arr,
         .t_arr = t_arr,
         .obliquity_arr = obliquity_arr,
         .n_exchanges_arr = n_exchanges_arr,
@@ -585,6 +693,7 @@ void hj_run_full_simulation(
             u_min, u_max, du, 1.0 / du, z_max, F_vals, Fp_vals, u_inv_guess, n_pts,
         },
         .enc = hj_unpack_enc_vec(enc_vec),
+        .evo = hj_unpack_evo_vec(evo_vec),
         .cfg = {
             b_max, tidal_thresh, slow_thresh, xi, epsilon,
             phase_at_pericentre, early_exit, hybrid_switch,
@@ -627,6 +736,10 @@ double hj_sample_m3_c(double u, const double* imf_vec) {
         imf_vec[5], imf_vec[6], imf_vec[7], imf_vec[8], imf_vec[9],
     };
     return hj_sample_m3(u, &imf);
+}
+
+double hj_evolve_perturber_mass_c(double m_zams, double t_myr, int* out_kind) {
+    return hj_evolve_perturber_mass(m_zams, t_myr, out_kind);
 }
 
 void hj_apply_tidal_c(

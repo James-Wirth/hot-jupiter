@@ -4,9 +4,10 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from hj.cluster import Cluster, LocalEnvironment, Plummer
+    from hj.cluster import Cluster, LocalEnvironment, Plummer, TabulatedCluster
     from hj.config import (
         EncounterConfig,
+        EvolutionConfig,
         ExperimentConfig,
         IMFConfig,
         ModelConfig,
@@ -34,6 +35,7 @@ __all__ = [
     "PlanetConfig",
     "TidalConfig",
     "EncounterConfig",
+    "EvolutionConfig",
     "StoppingConfig",
     "NumericalSettings",
     "ModelConfig",
@@ -42,6 +44,7 @@ __all__ = [
     "Cluster",
     "LocalEnvironment",
     "Plummer",
+    "TabulatedCluster",
     "StopCode",
     "State",
     "RunResult",
@@ -58,12 +61,12 @@ __all__ = [
 ]
 
 _EXPORTS: dict[str, str] = {
-    **dict.fromkeys(__all__[:10], "hj.config"),
-    **dict.fromkeys(__all__[10:13], "hj.cluster"),
-    **dict.fromkeys(__all__[13:16], "hj.types"),
-    **dict.fromkeys(__all__[16:21], "hj.runner"),
-    **dict.fromkeys(__all__[21:24], "hj.io"),
-    **dict.fromkeys(__all__[24:26], "hj.paired"),
+    **dict.fromkeys(__all__[:11], "hj.config"),
+    **dict.fromkeys(__all__[11:15], "hj.cluster"),
+    **dict.fromkeys(__all__[15:18], "hj.types"),
+    **dict.fromkeys(__all__[18:23], "hj.runner"),
+    **dict.fromkeys(__all__[23:26], "hj.io"),
+    **dict.fromkeys(__all__[26:28], "hj.paired"),
 }
 
 

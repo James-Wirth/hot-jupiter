@@ -16,6 +16,7 @@ import rebound
 
 from hj.config import (
     EncounterConfig,
+    EvolutionConfig,
     IMFConfig,
     ModelConfig,
     NumericalSettings,
@@ -39,6 +40,7 @@ __all__ = [
     "run_full_simulation",
     "solve_kepler",
     "sample_m3",
+    "evolve_perturber_mass",
     "apply_tidal_exact",
     "apply_tidal_extended",
     "eval_encounter",
@@ -72,7 +74,7 @@ _DEFAULT_NUMERICS = NumericalSettings()
 _DEFAULT_TIDES = TidalConfig()
 
 _FULL_SIM_ARGTYPES = [
-    *([_DP] * 9),
+    *([_DP] * 10),
     _I32P,
     _I8P,
     _DP,
@@ -86,6 +88,7 @@ _FULL_SIM_ARGTYPES = [
     _I,
     _I,
     *([_D] * 4),
+    _DP,
     _DP,
     _DP,
     _DP,
@@ -295,6 +298,9 @@ def _load_library() -> ctypes.CDLL | None:
         lib.hj_sample_m3_c.argtypes = [_D, _DP]
         lib.hj_sample_m3_c.restype = _D
 
+        lib.hj_evolve_perturber_mass_c.argtypes = [_D, _D, ctypes.POINTER(_I)]
+        lib.hj_evolve_perturber_mass_c.restype = _D
+
         lib.hj_apply_tidal_c.argtypes = [
             *([_D] * 13),
             *([_DP] * 3),
@@ -465,6 +471,33 @@ def _pack_enc_vec(
     )
 
 
+def _pack_evo_vec(
+    cluster: Cluster,
+    evo: EvolutionConfig,
+) -> np.ndarray:
+    m_avg = float(getattr(cluster, "M_avg", 0.5))
+    lag_max = min(
+        1.0 - 1.0e-5, float(cluster.enclosed_mass_fraction(cluster.r_max, 0.0))
+    )
+    if not (0.0 < lag_max < 1.0):
+        lag_max = 1.0 - 1.0e-5
+    return np.array(
+        [
+            float(int(evo.evolving_perturber_imf)),
+            evo.ns_retention_fraction,
+            evo.bh_retention_fraction,
+            float(int(evo.radial_diffusion)),
+            evo.relaxation_time_myr,
+            evo.mass_segregation_strength,
+            m_avg,
+            lag_max,
+            float(int(evo.host_stellar_evolution)),
+            evo.rgb_max_radius_au,
+        ],
+        dtype=np.float64,
+    )
+
+
 def run_full_simulation(
     state: State,
     cluster: Cluster,
@@ -506,16 +539,18 @@ def run_full_simulation(
         ) = _tabulate_cluster(cluster, state.lagrange, float(time_total))
         n_tot_ptr, sigma_v_ptr = dp(n_tot_grid), dp(sigma_v_grid)
 
-    num, pl, st, td, ec = (
+    num, pl, st, td, ec, ev = (
         config.numerics,
         config.planet,
         config.stopping,
         config.tides,
         config.encounters,
+        config.evolution,
     )
     imf_vec = np.asarray(imf_kernel_params(config.imf), dtype=np.float64)
     tidal_vec = _pack_tidal_vec(pl, st, td)
     enc_vec = _pack_enc_vec(config.imf, st, ec)
+    evo_vec = _pack_evo_vec(cluster, ev)
     r_td, r_hj, r_wj = (
         np.ascontiguousarray(arr, dtype=np.float64)
         for arr in critical_radii(state.m1, state.m2, pl, st)
@@ -532,6 +567,7 @@ def run_full_simulation(
         dp(state.m1_final),
         dp(state.m2),
         dp(state.lagrange),
+        dp(state.lagrange_final),
         dp(state.t),
         dp(state.obliquity),
         state.n_exchanges.ctypes.data_as(_I32P),
@@ -557,6 +593,7 @@ def run_full_simulation(
         dp(imf_vec),
         dp(tidal_vec),
         dp(enc_vec),
+        dp(evo_vec),
         tbl.u_min,
         tbl.u_max,
         tbl.du,
@@ -588,6 +625,17 @@ def solve_kepler(mean_anom: float, e: float) -> float:
 def sample_m3(u: float, imf: IMFKernelParams) -> float:
     imf_vec = np.asarray(imf, dtype=np.float64)
     return float(_require_lib().hj_sample_m3_c(float(u), imf_vec.ctypes.data_as(_DP)))
+
+
+def evolve_perturber_mass(m_zams: float, t_myr: float) -> tuple[float, int]:
+    """Return (mass_now, kind) where kind: 0=MS, 1=WD, 2=NS, 3=BH."""
+    kind = _I()
+    mass = float(
+        _require_lib().hj_evolve_perturber_mass_c(
+            float(m_zams), float(t_myr), ctypes.byref(kind)
+        )
+    )
+    return mass, int(kind.value)
 
 
 def apply_tidal_exact(

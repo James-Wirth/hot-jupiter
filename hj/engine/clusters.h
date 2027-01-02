@@ -6,8 +6,13 @@
 #ifndef HJ_G
 #define HJ_G (4.0 * M_PI * M_PI)
 #endif
+#ifndef HJ_R_SUN_AU
+#define HJ_R_SUN_AU 0.004650467260962157
+#endif
 #define HJ_AU_PER_PC 206265.0
 #define HJ_A_OVER_RH 0.766
+/* Standard deviation of logit(U(0,1)) = pi / sqrt(3) */
+#define HJ_LOGIT_STD 1.8137993642342178
 
 typedef enum {
     HJ_CLUSTER_PLUMMER = 0,
@@ -155,6 +160,107 @@ static inline double hj_sample_m3(double u, const HJIMFParams* imf) {
         return imf->m_br * exp(w * imf->m_max_p2_diff);
     }
     return pow(imf->m_br_p2 + w * imf->m_max_p2_diff, 1.0 / imf->p2);
+}
+
+/* Main-sequence lifetime [Myr] fit across 0.1 - 100 M_sun */
+static inline double hj_ms_lifetime_myr(double m_zams) {
+    if (m_zams <= 0.0) {
+        return 1.0e12;
+    }
+    return 10000.0 * pow(m_zams, -2.5) + 3.0;
+}
+
+/* Initial-Final Mass Relation (Kalirai et al. 2008 WD; standard NS/BH).
+ * out_kind: 1 = WD, 2 = NS, 3 = BH. */
+static inline double hj_remnant_mass(double m_zams, int* out_kind) {
+    if (m_zams < 8.0) {
+        if (out_kind) *out_kind = 1;
+        double m_wd = 0.109 * m_zams + 0.394;
+        return m_wd < m_zams ? m_wd : m_zams;
+    }
+    if (m_zams < 20.0) {
+        if (out_kind) *out_kind = 2;
+        return 1.4;
+    }
+    if (out_kind) *out_kind = 3;
+    double m_bh = 0.35 * m_zams;
+    return m_bh > 30.0 ? 30.0 : m_bh;
+}
+
+/* Map ZAMS mass to present-day mass at age t_myr. out_kind: 0=MS, 1=WD, 2=NS, 3=BH */
+static inline double hj_evolve_perturber_mass(double m_zams, double t_myr, int* out_kind) {
+    if (t_myr <= hj_ms_lifetime_myr(m_zams)) {
+        if (out_kind) *out_kind = 0;
+        return m_zams;
+    }
+    return hj_remnant_mass(m_zams, out_kind);
+}
+
+/* Host-star evolutionary state (MS -> RGB expansion -> adiabatic WD/remnant) */
+static inline void hj_host_star_state(
+    double m1_zams,
+    double t_myr,
+    double stellar_radius_exp,
+    double rgb_max_radius_au,
+    double* out_m1,
+    double* out_r_star,
+    double* out_r_rgb_peak,
+    int* out_is_remnant
+) {
+    double t_ms = hj_ms_lifetime_myr(m1_zams);
+    double t_gb = 0.12 * t_ms;
+    double r_ms = HJ_R_SUN_AU * pow(m1_zams, stellar_radius_exp);
+    double m_cap = m1_zams < 2.0 ? m1_zams : 2.0;
+    double r_rgb = rgb_max_radius_au * sqrt(m_cap);
+    if (r_rgb < r_ms) r_rgb = r_ms;
+    if (out_r_rgb_peak) *out_r_rgb_peak = r_rgb;
+
+    if (t_myr <= t_ms) {
+        *out_m1 = m1_zams;
+        *out_r_star = r_ms;
+        *out_is_remnant = 0;
+    } else if (t_myr < t_ms + t_gb) {
+        double frac = (t_myr - t_ms) / t_gb;
+        *out_m1 = m1_zams;
+        *out_r_star = r_ms * pow(r_rgb / r_ms, frac);
+        *out_is_remnant = 0;
+    } else {
+        int kind = 0;
+        *out_m1 = hj_remnant_mass(m1_zams, &kind);
+        *out_r_star = 0.01 * HJ_R_SUN_AU;
+        *out_is_remnant = 1;
+    }
+}
+
+/* Exact discrete-time Ornstein-Uhlenbeck radial diffusion + mass segregation in logit(L) */
+static inline double hj_diffuse_lagrange(
+    double lag,
+    double dt_myr,
+    double m_host,
+    double m_avg,
+    double t_rh,
+    double beta_seg,
+    double lag_max,
+    double normal_draw
+) {
+    if (dt_myr <= 0.0 || t_rh <= 0.0) {
+        return lag;
+    }
+    double lag_c = lag;
+    if (lag_c < 1.0e-5) lag_c = 1.0e-5;
+    if (lag_c > 1.0 - 1.0e-5) lag_c = 1.0 - 1.0e-5;
+
+    double z = log(lag_c / (1.0 - lag_c));
+    double z_eq = (beta_seg > 0.0 && m_host > 0.0 && m_avg > 0.0)
+        ? (-beta_seg * log(m_host / m_avg))
+        : 0.0;
+    double phi = exp(-dt_myr / t_rh);
+    double z_new = z_eq + (z - z_eq) * phi
+                 + HJ_LOGIT_STD * sqrt(fmax(0.0, 1.0 - phi * phi)) * normal_draw;
+    double lag_new = 1.0 / (1.0 + exp(-z_new));
+    if (lag_new < 1.0e-5) lag_new = 1.0e-5;
+    if (lag_new > lag_max) lag_new = lag_max;
+    return lag_new;
 }
 
 #endif /* HJ_ENGINE_CLUSTERS_H */

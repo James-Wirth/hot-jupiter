@@ -141,7 +141,7 @@ def _execute_prepared(
             "system_id": np.arange(num_systems, dtype=np.int64),
             "replicate_id": [str(seed_seq.entropy)] * num_systems,
             "r": np.asarray(
-                cluster.radius(state.lagrange, float(time_myr)), dtype=np.float64
+                cluster.radius(state.lagrange_final, float(time_myr)), dtype=np.float64
             ),
             "e_init": state.e_init,
             "a_init": state.a_init,
@@ -149,6 +149,7 @@ def _execute_prepared(
             "m1_final": state.m1_final,
             "m2": state.m2,
             "lagrange": state.lagrange,
+            "lagrange_final": state.lagrange_final,
             "e": state.e,
             "a": state.a,
             "r_p": state.r_p,

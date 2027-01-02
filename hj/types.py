@@ -56,6 +56,7 @@ class State:
     m1_final: np.ndarray
     m2: np.ndarray
     lagrange: np.ndarray
+    lagrange_final: np.ndarray
     t: np.ndarray
     obliquity: np.ndarray
     n_exchanges: np.ndarray
@@ -74,6 +75,7 @@ class State:
             m1_final=np.empty(n, np.float64),
             m2=np.empty(n, np.float64),
             lagrange=np.empty(n, np.float64),
+            lagrange_final=np.empty(n, np.float64),
             t=np.zeros(n, np.float64),
             obliquity=np.zeros(n, np.float64),
             n_exchanges=np.zeros(n, np.int32),

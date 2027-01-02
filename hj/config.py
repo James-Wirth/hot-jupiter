@@ -16,6 +16,7 @@ __all__ = [
     "PlanetConfig",
     "TidalConfig",
     "EncounterConfig",
+    "EvolutionConfig",
     "StoppingConfig",
     "NumericalSettings",
     "ModelConfig",
@@ -325,6 +326,54 @@ class EncounterConfig(_Section):
 
 
 @dataclass(frozen=True)
+class EvolutionConfig(_Section):
+    _section: ClassVar[str] = "evolution"
+
+    # Time-evolving perturber mass function (MS turnoff + WD/NS/BH IFMR)
+    evolving_perturber_imf: bool = False
+    ns_retention_fraction: float = 0.1
+    bh_retention_fraction: float = 0.25
+
+    # Radial mixing (two-body relaxation) & mass segregation in Lagrangian radius
+    radial_diffusion: bool = False
+    relaxation_time_myr: float = 3500.0
+    mass_segregation_strength: float = 0.5
+
+    # Host-star evolution (RGB radius expansion / engulfment + adiabatic WD mass loss)
+    host_stellar_evolution: bool = False
+    rgb_max_radius_au: float = 0.5
+
+    def __post_init__(self) -> None:
+        _check_fields(
+            self,
+            "evolution",
+            positive=("relaxation_time_myr", "rgb_max_radius_au"),
+            nonnegative=(
+                "ns_retention_fraction",
+                "bh_retention_fraction",
+                "mass_segregation_strength",
+            ),
+            bools=(
+                "evolving_perturber_imf",
+                "radial_diffusion",
+                "host_stellar_evolution",
+            ),
+        )
+        if self.ns_retention_fraction > 1.0:
+            raise ValueError("Require evolution.ns_retention_fraction <= 1")
+        if self.bh_retention_fraction > 1.0:
+            raise ValueError("Require evolution.bh_retention_fraction <= 1")
+
+    @property
+    def has_extended_evolution(self) -> bool:
+        return (
+            self.evolving_perturber_imf
+            or self.radial_diffusion
+            or self.host_stellar_evolution
+        )
+
+
+@dataclass(frozen=True)
 class StoppingConfig(_Section):
     _section: ClassVar[str] = "stopping"
 
@@ -393,6 +442,7 @@ _MODEL_SECTIONS: dict[str, type[_Section]] = {
     "planet": PlanetConfig,
     "tides": TidalConfig,
     "encounters": EncounterConfig,
+    "evolution": EvolutionConfig,
     "stopping": StoppingConfig,
     "numerics": NumericalSettings,
 }
@@ -416,6 +466,7 @@ class ModelConfig(_Section):
     numerics: NumericalSettings = field(default_factory=NumericalSettings)
     tides: TidalConfig = field(default_factory=TidalConfig)
     encounters: EncounterConfig = field(default_factory=EncounterConfig)
+    evolution: EvolutionConfig = field(default_factory=EvolutionConfig)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ModelConfig:
