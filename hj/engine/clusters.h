@@ -284,6 +284,166 @@ static inline double hj_evolve_perturber_mass(double m_zams, double t_myr, int* 
     return hj_remnant_mass(m_zams, out_kind);
 }
 
+/* Helper: integral of broken power-law IMF over [lo, hi] (unnormalized) */
+static inline double hj_imf_segment_int(
+    double lo, double hi, double p, double scale
+) {
+    if (hi <= lo) return 0.0;
+    if (p == 0.0) return scale * log(hi / lo);
+    return scale * (pow(hi, p) - pow(lo, p)) / p;
+}
+
+/* Sample from broken power-law IMF restricted to [lo, hi] given u in [0, 1]. */
+static inline double hj_imf_interval_mass(
+    const HJIMFParams* imf,
+    double lo,
+    double hi,
+    double* out_weight,
+    double u_draw
+) {
+    double a = lo > imf->m_min ? lo : imf->m_min;
+    double b = hi < imf->m_max ? hi : imf->m_max;
+    if (b <= a) {
+        if (out_weight) *out_weight = 0.0;
+        return a;
+    }
+    double scale2 = pow(imf->m_br, imf->p1 - imf->p2);
+    double a1 = a;
+    double b1 = b < imf->m_br ? b : imf->m_br;
+    double w1 = hj_imf_segment_int(a1, b1, imf->p1, 1.0);
+    double a2 = a > imf->m_br ? a : imf->m_br;
+    double b2 = b;
+    double w2 = hj_imf_segment_int(a2, b2, imf->p2, scale2);
+    double w_tot = w1 + w2;
+    if (out_weight) *out_weight = w_tot;
+    if (w_tot <= 0.0) return a;
+
+    if (w1 > 0.0 && (w2 <= 0.0 || u_draw * w_tot <= w1)) {
+        double v = (w2 <= 0.0) ? u_draw : (u_draw * w_tot / w1);
+        if (imf->p1 == 0.0) return a1 * pow(b1 / a1, v);
+        double ap = pow(a1, imf->p1);
+        return pow(ap + v * (pow(b1, imf->p1) - ap), 1.0 / imf->p1);
+    }
+    double v = (w1 <= 0.0) ? u_draw : ((u_draw * w_tot - w1) / w2);
+    if (imf->p2 == 0.0) return a2 * pow(b2 / a2, v);
+    double ap = pow(a2, imf->p2);
+    return pow(ap + v * (pow(b2, imf->p2) - ap), 1.0 / imf->p2);
+}
+
+/* Multi-mass segregated perturber sampler p(m3 | lagrange, t_myr).
+ * Decomposes the cluster into 5 physical species:
+ *   0: Low-mass MS  [m_min, min(m_br, m_to)]
+ *   1: High-mass MS [m_br, m_to]
+ *   2: White dwarfs (m_to, 8 M_sun)
+ *   3: Neutron stars [8, 20 M_sun)  (weighted by ns_ret)
+ *   4: Black holes   [20, m_max]    (weighted by bh_ret)
+ * Each species k has radial distribution N(z_k, sigma_z^2) in logit(L) where
+ * z_k = -beta_seg * ln(m_char_k / m_avg), concentrating remnants in the core
+ * and low-mass MS stars in the halo. Exact O(1) draw with zero rejection. */
+static inline double hj_sample_segregated_m3(
+    double u_comp,
+    double u_mass,
+    double lagrange,
+    double t_myr,
+    const HJIMFParams* imf,
+    double m_avg,
+    double beta_seg,
+    double ns_ret,
+    double bh_ret,
+    int* out_kind
+) {
+    /* Main-sequence turnoff mass at t_myr */
+    double m_to = (t_myr > 3.0) ? pow((t_myr - 3.0) / 10000.0, -0.4) : 1.0e9;
+
+    double lo[5], hi[5], ret[5], m_char[5];
+    /* 0: Low-mass MS */
+    lo[0] = imf->m_min;
+    hi[0] = imf->m_br < m_to ? imf->m_br : m_to;
+    ret[0] = 1.0;
+    m_char[0] = sqrt(imf->m_min * (hi[0] > imf->m_min ? hi[0] : imf->m_min));
+
+    /* 1: High-mass MS */
+    lo[1] = imf->m_br;
+    hi[1] = m_to < imf->m_max ? m_to : imf->m_max;
+    ret[1] = 1.0;
+    m_char[1] = sqrt(lo[1] * (hi[1] > lo[1] ? hi[1] : lo[1]));
+
+    /* 2: White dwarfs */
+    lo[2] = m_to;
+    hi[2] = 8.0;
+    ret[2] = 1.0;
+    double m_wd_mid = 0.5 * ((lo[2] < 8.0 ? lo[2] : 8.0) + 8.0);
+    m_char[2] = 0.109 * m_wd_mid + 0.394;
+
+    /* 3: Neutron stars */
+    lo[3] = m_to > 8.0 ? m_to : 8.0;
+    hi[3] = 20.0;
+    ret[3] = ns_ret;
+    m_char[3] = 1.4;
+
+    /* 4: Black holes */
+    lo[4] = m_to > 20.0 ? m_to : 20.0;
+    hi[4] = imf->m_max;
+    ret[4] = bh_ret;
+    double bh_mid = 0.5 * (lo[4] + (imf->m_max > lo[4] ? imf->m_max : lo[4]));
+    double m_bh_c = 0.35 * bh_mid;
+    m_char[4] = m_bh_c > 30.0 ? 30.0 : (m_bh_c > 5.0 ? m_bh_c : 7.0);
+
+    double lag_c = lagrange;
+    if (lag_c < 1.0e-5) lag_c = 1.0e-5;
+    if (lag_c > 1.0 - 1.0e-5) lag_c = 1.0 - 1.0e-5;
+    double z = log(lag_c / (1.0 - lag_c));
+    double inv_2sig2 = 1.0 / (2.0 * HJ_LOGIT_STD * HJ_LOGIT_STD);
+    double m_ref = m_avg > 0.0 ? m_avg : 0.5;
+
+    double log_w[5];
+    double max_log = -1.0e300;
+    int valid[5] = {0, 0, 0, 0, 0};
+
+    for (int k = 0; k < 5; k++) {
+        double w_imf = 0.0;
+        if (ret[k] > 0.0 && hi[k] > lo[k]) {
+            hj_imf_interval_mass(imf, lo[k], hi[k], &w_imf, 0.5);
+        }
+        double f_k = w_imf * ret[k];
+        if (f_k > 0.0) {
+            double z_k = (beta_seg > 0.0) ? (-beta_seg * log(m_char[k] / m_ref)) : 0.0;
+            double dz = z - z_k;
+            log_w[k] = log(f_k) - dz * dz * inv_2sig2;
+            valid[k] = 1;
+            if (log_w[k] > max_log) max_log = log_w[k];
+        } else {
+            log_w[k] = -1.0e300;
+        }
+    }
+
+    double w_sum = 0.0;
+    double w_norm[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+    for (int k = 0; k < 5; k++) {
+        if (valid[k]) {
+            w_norm[k] = exp(log_w[k] - max_log);
+            w_sum += w_norm[k];
+        }
+    }
+    if (w_sum <= 0.0) {
+        if (out_kind) *out_kind = 0;
+        return hj_sample_m3(u_mass, imf);
+    }
+
+    double target = u_comp * w_sum;
+    double acc = 0.0;
+    int chosen = 0;
+    for (int k = 0; k < 5; k++) {
+        if (!valid[k]) continue;
+        acc += w_norm[k];
+        chosen = k;
+        if (target <= acc) break;
+    }
+
+    double m_zams = hj_imf_interval_mass(imf, lo[chosen], hi[chosen], NULL, u_mass);
+    return hj_evolve_perturber_mass(m_zams, t_myr, out_kind);
+}
+
 /* Host-star evolutionary state (MS -> RGB expansion -> adiabatic WD/remnant) */
 static inline void hj_host_star_state(
     double m1_zams,

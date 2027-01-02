@@ -40,8 +40,10 @@ __all__ = [
     "run_full_simulation",
     "solve_kepler",
     "sample_m3",
+    "sample_segregated_m3",
     "evolve_perturber_mass",
     "apply_zlk_secular",
+    "apply_cluster_tide_secular",
     "apply_tidal_exact",
     "apply_tidal_extended",
     "eval_encounter",
@@ -307,6 +309,17 @@ def _load_library() -> ctypes.CDLL | None:
         lib.hj_evolve_perturber_mass_c.argtypes = [_D, _D, ctypes.POINTER(_I)]
         lib.hj_evolve_perturber_mass_c.restype = _D
 
+        lib.hj_sample_segregated_m3_c.argtypes = [
+            *([_D] * 4),
+            _DP,
+            *([_D] * 4),
+            ctypes.POINTER(_I),
+        ]
+        lib.hj_sample_segregated_m3_c.restype = _D
+
+        lib.hj_apply_cluster_tide_c.argtypes = [*([_D] * 8)]
+        lib.hj_apply_cluster_tide_c.restype = _D
+
         lib.hj_apply_zlk_c.argtypes = [*([_D] * 8)]
         lib.hj_apply_zlk_c.restype = _D
 
@@ -511,6 +524,9 @@ def _pack_evo_vec(
             evo.evaporation_time_myr,
             evo.cluster_dissolution_myr,
             evo.escape_lagrange,
+            float(int(evo.segregated_perturber_imf)),
+            float(int(evo.cluster_tide_secular)),
+            evo.cluster_tide_gamma,
         ],
         dtype=np.float64,
     )
@@ -680,6 +696,62 @@ def evolve_perturber_mass(m_zams: float, t_myr: float) -> tuple[float, int]:
         )
     )
     return mass, int(kind.value)
+
+
+def sample_segregated_m3(
+    u_comp: float,
+    u_mass: float,
+    lagrange: float,
+    t_myr: float,
+    imf: IMFKernelParams,
+    *,
+    m_avg: float = 0.5,
+    beta_seg: float = 0.5,
+    ns_ret: float = 0.1,
+    bh_ret: float = 0.25,
+) -> tuple[float, int]:
+    """Return (mass_now, kind) from the 5-component mass-segregated perturber IMF."""
+    imf_vec = np.asarray(imf, dtype=np.float64)
+    kind = _I()
+    mass = float(
+        _require_lib().hj_sample_segregated_m3_c(
+            float(u_comp),
+            float(u_mass),
+            float(lagrange),
+            float(t_myr),
+            imf_vec.ctypes.data_as(_DP),
+            float(m_avg),
+            float(beta_seg),
+            float(ns_ret),
+            float(bh_ret),
+            ctypes.byref(kind),
+        )
+    )
+    return mass, int(kind.value)
+
+
+def apply_cluster_tide_secular(
+    e: float,
+    a: float,
+    m1: float,
+    n_tot: float,
+    m_avg: float,
+    cos_inc_cl: float,
+    gamma_tide: float,
+    dt_myr: float,
+) -> float:
+    return float(
+        _require_lib().hj_apply_cluster_tide_c(
+            float(e),
+            float(a),
+            float(m1),
+            float(n_tot),
+            float(m_avg),
+            float(cos_inc_cl),
+            float(gamma_tide),
+            float(dt_myr),
+        )
+    )
 
 
 def apply_zlk_secular(

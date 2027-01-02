@@ -98,6 +98,9 @@ typedef struct {
     double evaporation_time_myr;
     double cluster_dissolution_myr;
     double escape_lagrange;
+    int segregated_perturber_imf;
+    int cluster_tide_secular;
+    double cluster_tide_gamma;
 } HJEvolutionConfig;
 
 typedef struct {
@@ -152,8 +155,25 @@ static inline double hj_draw_perturber_mass(
     uint64_t* rng_s,
     const HJIMFParams* imf,
     const HJEvolutionConfig* evo,
+    double lagrange,
     double t_myr
 ) {
+    if (evo->segregated_perturber_imf) {
+        double u_comp = hj_rand_u01(rng_s);
+        double u_mass = hj_rand_u01(rng_s);
+        return hj_sample_segregated_m3(
+            u_comp,
+            u_mass,
+            lagrange,
+            t_myr,
+            imf,
+            evo->cluster_m_avg,
+            evo->mass_segregation_strength,
+            evo->ns_retention_fraction,
+            evo->bh_retention_fraction,
+            NULL
+        );
+    }
     if (!evo->evolving_perturber_imf) {
         return hj_sample_m3(hj_rand_u01(rng_s), imf);
     }
@@ -252,6 +272,9 @@ static void* hj_full_worker_fn(void* arg) {
         uint64_t phase_s = w->phase_rng_state_arr[i];
         int code = HJ_STOP_UNSET;
         int has_stellar_tides = local_tidal.stellar_tides || local_tidal.coupled_stellar_spin;
+        double cos_inc_cl = w->evo.cluster_tide_secular
+            ? (2.0 * hj_rand_u01(&rng_s) - 1.0)
+            : 1.0;
 
         double t_evap_escape = 1.0e300;
         if (w->evo.cluster_escape && !escaped) {
@@ -267,6 +290,7 @@ static void* hj_full_worker_fn(void* arg) {
         for (int step = 0; step < w->cfg.max_steps; step++) {
             double t_prev = t;
             double new_t;
+            double n_tot_cur = 0.0;
             double sigma_rel = 0.0;
             double r_p_max = 0.0;
             double theta_foc = 0.0;
@@ -284,6 +308,7 @@ static void* hj_full_worker_fn(void* arg) {
             } else {
                 double n_tot, sigma_v;
                 hj_cluster_env(&w->cluster, lag, t, &n_tot, &sigma_v);
+                n_tot_cur = n_tot;
                 sigma_rel = sigma_v * HJ_SQRT_2;
 
                 double rate;
@@ -318,6 +343,12 @@ static void* hj_full_worker_fn(void* arg) {
             if (comp_active && w->arch.enable_zlk && new_t > t) {
                 hj_apply_zlk_secular(
                     &e, a, m1, comp_a, comp_e, comp_m, comp_inc, new_t - t
+                );
+            }
+            if (!escaped && w->evo.cluster_tide_secular && new_t > t) {
+                hj_apply_cluster_tide_secular(
+                    &e, a, m1, n_tot_cur, w->evo.cluster_m_avg,
+                    cos_inc_cl, w->evo.cluster_tide_gamma, new_t - t
                 );
             }
 
@@ -437,7 +468,7 @@ static void* hj_full_worker_fn(void* arg) {
                 lan = hj_rand_u01(&rng_s) * HJ_TWO_PI;
                 aop = hj_rand_u01(&rng_s) * HJ_TWO_PI;
                 inc = acos(1.0 - 2.0 * hj_rand_u01(&rng_s));
-                m3 = hj_draw_perturber_mass(&rng_s, &w->imf, &w->evo, t);
+                m3 = hj_draw_perturber_mass(&rng_s, &w->imf, &w->evo, lag, t);
                 if (w->enc.binary_fraction > 0.0 && hj_rand_u01(&rng_s) < w->enc.binary_fraction) {
                     is_binary = 1;
                     m3a = m3;
@@ -467,7 +498,7 @@ static void* hj_full_worker_fn(void* arg) {
                 lan = hj_rand_u01(&rng_s) * HJ_TWO_PI;
                 aop = hj_rand_u01(&rng_s) * HJ_TWO_PI;
                 inc = acos(1.0 - 2.0 * hj_rand_u01(&rng_s));
-                m3 = hj_draw_perturber_mass(&rng_s, &w->imf, &w->evo, t);
+                m3 = hj_draw_perturber_mass(&rng_s, &w->imf, &w->evo, lag, t);
                 if (w->enc.binary_fraction > 0.0 && hj_rand_u01(&rng_s) < w->enc.binary_fraction) {
                     is_binary = 1;
                     m3a = m3;
@@ -763,6 +794,9 @@ static inline HJEvolutionConfig hj_unpack_evo_vec(const double* v) {
         .evaporation_time_myr = v[11],
         .cluster_dissolution_myr = v[12],
         .escape_lagrange = v[13],
+        .segregated_perturber_imf = (int)v[14],
+        .cluster_tide_secular = (int)v[15],
+        .cluster_tide_gamma = v[16],
     };
     return ev;
 }
@@ -963,6 +997,43 @@ double hj_sample_m3_c(double u, const double* imf_vec) {
 
 double hj_evolve_perturber_mass_c(double m_zams, double t_myr, int* out_kind) {
     return hj_evolve_perturber_mass(m_zams, t_myr, out_kind);
+}
+
+double hj_sample_segregated_m3_c(
+    double u_comp,
+    double u_mass,
+    double lagrange,
+    double t_myr,
+    const double* imf_vec,
+    double m_avg,
+    double beta_seg,
+    double ns_ret,
+    double bh_ret,
+    int* out_kind
+) {
+    HJIMFParams imf = {
+        imf_vec[0], imf_vec[1], imf_vec[2], imf_vec[3], imf_vec[4],
+        imf_vec[5], imf_vec[6], imf_vec[7], imf_vec[8], imf_vec[9],
+    };
+    return hj_sample_segregated_m3(
+        u_comp, u_mass, lagrange, t_myr, &imf, m_avg, beta_seg, ns_ret, bh_ret, out_kind
+    );
+}
+
+double hj_apply_cluster_tide_c(
+    double e,
+    double a,
+    double m1,
+    double n_tot,
+    double m_avg,
+    double cos_inc_cl,
+    double gamma_tide,
+    double dt_myr
+) {
+    hj_apply_cluster_tide_secular(
+        &e, a, m1, n_tot, m_avg, cos_inc_cl, gamma_tide, dt_myr
+    );
+    return e;
 }
 
 double hj_apply_zlk_c(

@@ -354,6 +354,7 @@ class EvolutionConfig(_Section):
 
     # Time-evolving perturber mass function (MS turnoff + WD/NS/BH IFMR)
     evolving_perturber_imf: bool = False
+    segregated_perturber_imf: bool = False
     ns_retention_fraction: float = 0.1
     bh_retention_fraction: float = 0.25
 
@@ -372,11 +373,20 @@ class EvolutionConfig(_Section):
     cluster_dissolution_myr: float = 0.0
     escape_lagrange: float = 0.95
 
+    # Cluster-tide secular dynamics (Hamilton & Rafikov 2019)
+    cluster_tide_secular: bool = False
+    cluster_tide_gamma: float = 0.35
+
     def __post_init__(self) -> None:
         _check_fields(
             self,
             "evolution",
-            positive=("relaxation_time_myr", "rgb_max_radius_au", "escape_lagrange"),
+            positive=(
+                "relaxation_time_myr",
+                "rgb_max_radius_au",
+                "escape_lagrange",
+                "cluster_tide_gamma",
+            ),
             nonnegative=(
                 "ns_retention_fraction",
                 "bh_retention_fraction",
@@ -386,9 +396,11 @@ class EvolutionConfig(_Section):
             ),
             bools=(
                 "evolving_perturber_imf",
+                "segregated_perturber_imf",
                 "radial_diffusion",
                 "host_stellar_evolution",
                 "cluster_escape",
+                "cluster_tide_secular",
             ),
         )
         if self.ns_retention_fraction > 1.0:
@@ -397,14 +409,18 @@ class EvolutionConfig(_Section):
             raise ValueError("Require evolution.bh_retention_fraction <= 1")
         if self.escape_lagrange >= 1.0:
             raise ValueError("Require evolution.escape_lagrange < 1")
+        if self.cluster_tide_gamma > 1.0:
+            raise ValueError("Require evolution.cluster_tide_gamma <= 1")
 
     @property
     def has_extended_evolution(self) -> bool:
         return (
             self.evolving_perturber_imf
+            or self.segregated_perturber_imf
             or self.radial_diffusion
             or self.host_stellar_evolution
             or self.cluster_escape
+            or self.cluster_tide_secular
         )
 
 

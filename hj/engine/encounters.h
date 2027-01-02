@@ -784,6 +784,59 @@ static inline void hj_apply_zlk_secular(
     *e_io = e_new;
 }
 
+/* Cluster-tide secular dynamics (Hamilton & Rafikov 2019, MNRAS 488, 5489 & 5512).
+ * Smooth cluster potential with tidal shape parameter gamma_tide in (0.2, 1.0]
+ * drives Kozai-Lidov-like eccentricity oscillations on wide orbits between flybys,
+ * quenched by 1PN GR apsidal precession at small semi-major axes. */
+static inline void hj_apply_cluster_tide_secular(
+    double* e_io,
+    double a,
+    double m1,
+    double n_tot,
+    double m_avg,
+    double cos_inc_cl,
+    double gamma_tide,
+    double dt_myr
+) {
+    double e = *e_io;
+    if (dt_myr <= 0.0 || e >= 1.0 || a <= 0.0 || m1 <= 0.0
+        || n_tot <= 0.0 || m_avg <= 0.0 || gamma_tide <= 0.2) {
+        return;
+    }
+    double ome2 = 1.0 - e * e;
+    double jz2 = ome2 * cos_inc_cl * cos_inc_cl;
+    double coeff = (10.0 * gamma_tide) / (1.0 + 5.0 * gamma_tide);
+    double e_max_sq = 1.0 - coeff * jz2;
+    if (e_max_sq <= e * e) {
+        return;
+    }
+    double e_max = sqrt(e_max_sq);
+
+    /* Local cluster mass density in M_sun / au^3 */
+    const double inv_au_per_pc3 = 1.0 / (206265.0 * 206265.0 * 206265.0);
+    double rho_au = n_tot * 1.0e6 * m_avg * inv_au_per_pc3;
+    double A_cl = 4.0 * M_PI * HJ_G * rho_au; /* yr^-2 */
+    double n_orb = sqrt(HJ_G * m1 / (a * a * a)); /* rad / yr */
+    double omega_sec = 0.75 * A_cl * gamma_tide / n_orb; /* rad / yr */
+    if (omega_sec <= 0.0 || !isfinite(omega_sec)) {
+        return;
+    }
+
+    /* 1PN GR apsidal precession quenching */
+    double gm1 = HJ_G * m1;
+    double omega_gr = 3.0 * gm1 * sqrt(gm1)
+                    / (HJ_C2_AU2_YR2 * pow(a, 2.5) * ome2);
+    if (omega_gr >= 3.0 * omega_sec) {
+        return;
+    }
+
+    double tau_sec_myr = 1.0e-6 / omega_sec;
+    double frac = -expm1(-dt_myr / tau_sec_myr);
+    double e_new = e + (e_max - e) * frac;
+    if (e_new > 0.999999) e_new = 0.999999;
+    *e_io = e_new;
+}
+
 static inline double hj_mutual_inclination(
     const struct reb_particle* p0,
     const struct reb_particle* p1,

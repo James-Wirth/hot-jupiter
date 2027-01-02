@@ -91,20 +91,24 @@ When any extended tidal mechanism is enabled, the engine switches from the $O(1)
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `evolving_perturber_imf` | `false` | Time-dependent perturber masses via MS lifetimes and WD/NS/BH IFMR |
+| `segregated_perturber_imf` | `false` | Multi-mass radially segregated perturber IMF $p(m_3 \mid L, t)$ (5 species: low/high-mass MS, WDs, NSs, BHs) |
 | `ns_retention_fraction` | `0.1` | Cluster retention fraction for neutron stars after natal kicks |
 | `bh_retention_fraction` | `0.25` | Cluster retention fraction for black holes after natal kicks |
 | `radial_diffusion` | `false` | Two-body relaxation radial mixing and mass segregation in Lagrangian radius |
 | `relaxation_time_myr` | `3500.0` | Half-mass relaxation timescale (Myr) |
-| `mass_segregation_strength` | `0.5` | Mass-segregation drift coefficient |
+| `mass_segregation_strength` | `0.5` | Mass-segregation drift coefficient (shared by host diffusion and segregated perturber IMF) |
 | `host_stellar_evolution` | `false` | Host RGB/AGB expansion (engulfment as `TD`) and adiabatic WD mass loss |
 | `rgb_max_radius_au` | `0.5` | Maximum RGB/AGB stellar radius (au) |
 | `cluster_escape` | `false` | Enable escape to the Galactic field (flybys cease while internal physics continues) |
 | `evaporation_time_myr` | `0.0` | Exponential cluster evaporation timescale (Myr; `0.0` disables) |
 | `cluster_dissolution_myr` | `0.0` | Complete cluster dissolution epoch (Myr; `0.0` disables) |
 | `escape_lagrange` | `0.95` | Lagrangian mass fraction boundary for diffusive tidal escape |
+| `cluster_tide_secular` | `false` | Smooth cluster-potential tidal secular oscillations (Hamilton & Rafikov 2019) |
+| `cluster_tide_gamma` | `0.35` | Cluster tidal potential shape parameter $\Gamma \in (0, 1]$ (Kozai–Lidov active for $\Gamma > 0.2$) |
 
 ### Physical Details
-- **Evolving perturber IMF (`evolving_perturber_imf`):** Maps zero-age main-sequence perturber draws through main-sequence lifetimes and a white dwarf / neutron star / black hole initial–final mass relation with configurable natal-kick retention fractions, eliminating unphysical late-time massive main-sequence flybys.
+- **Evolving & segregated perturber IMF (`evolving_perturber_imf`, `segregated_perturber_imf`):** Maps zero-age main-sequence perturber draws through main-sequence lifetimes and a white dwarf / neutron star / black hole initial–final mass relation with configurable natal-kick retention fractions. With `segregated_perturber_imf = true`, the perturber population is decomposed into five physical components (low-mass MS, high-mass MS, WDs, NSs, BHs) whose local weights vary with Lagrangian radius via $z_k = -\beta_{\text{seg}} \ln(\bar{m}_k / m_{\text{avg}})$, concentrating heavy dark remnants in the core and low-mass stars in the halo.
+- **Cluster-tide secular dynamics (`cluster_tide_secular`):** Models the continuous quadrupole tidal torque from the smooth cluster gravitational potential between discrete flybys following Hamilton & Rafikov (2019), exciting Kozai–Lidov-like eccentricity oscillations ($e_{\max} = \sqrt{1 - \frac{10\Gamma}{1 + 5\Gamma}(1 - e^2)\cos^2 i_{\text{cl}}}$ for $\Gamma > 0.2$) on wide orbits with 1PN GR apsidal precession quenching.
 - **Radial diffusion (`radial_diffusion`):** Mixes each planetary system radially via an exact discrete-time Ornstein–Uhlenbeck process in $\mathrm{logit}(L)$ on the relaxation timescale, with mass-segregation drift pulling heavier hosts toward the dense core and lighter hosts outward (`lagrange_final`).
 - **Cluster escape & field transition (`cluster_escape`):** Systems that evaporate (`evaporation_time_myr`), diffuse past `escape_lagrange`, or survive to open-cluster dissolution (`cluster_dissolution_myr`) escape into the Galactic field (`escaped`, `escape_time`): stellar flybys cease while internal tides, spin/obliquity damping, ZLK, and host-star evolution continue to `time_myr`.
 - **Host stellar evolution (`host_stellar_evolution`):** Tracks post-main-sequence RGB/AGB radius expansion—engulfing close planets as `TD`—followed by adiabatic envelope mass loss ($a \to a\,m_{1,\text{old}} / m_{1,\text{rem}}$) onto a compact remnant.
