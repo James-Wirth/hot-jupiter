@@ -94,6 +94,10 @@ typedef struct {
     double lag_max;
     int host_stellar_evolution;
     double rgb_max_radius_au;
+    int cluster_escape;
+    double evaporation_time_myr;
+    double cluster_dissolution_myr;
+    double escape_lagrange;
 } HJEvolutionConfig;
 
 typedef struct {
@@ -113,6 +117,7 @@ typedef struct {
     double* lagrange_final_arr;
     double* t_arr;
     double* obliquity_arr;
+    double* omega_star_arr;
     int32_t* n_exchanges_arr;
     double* comp_a_arr;
     double* comp_e_arr;
@@ -120,6 +125,8 @@ typedef struct {
     const double* comp_m_arr;
     int8_t* comp_active_arr;
     int32_t* n_scatterings_arr;
+    int8_t* escaped_arr;
+    double* escape_time_arr;
     int8_t* stop_code_arr;
     double* stop_time_arr;
     uint64_t* rng_state_arr;
@@ -229,7 +236,9 @@ static void* hj_full_worker_fn(void* arg) {
             : w->R_td_arr[i];
         double R_hj = w->R_hj_arr[i];
         double R_wj = w->R_wj_arr[i];
-        double sx = 0.0, sy = 0.0, sz = 1.0;
+        double init_psi = w->obliquity_arr[i];
+        double sx = sin(init_psi), sy = 0.0, sz = cos(init_psi);
+        double omega_star = w->omega_star_arr[i];
         int32_t n_exchanges = w->n_exchanges_arr[i];
         double comp_a = w->comp_a_arr[i];
         double comp_e = w->comp_e_arr[i];
@@ -237,37 +246,73 @@ static void* hj_full_worker_fn(void* arg) {
         double comp_m = w->comp_m_arr[i];
         int comp_active = (int)w->comp_active_arr[i];
         int32_t n_scatterings = w->n_scatterings_arr[i];
+        int escaped = (int)w->escaped_arr[i];
+        double escape_time = w->escape_time_arr[i];
         uint64_t rng_s = w->rng_state_arr[i];
         uint64_t phase_s = w->phase_rng_state_arr[i];
         int code = HJ_STOP_UNSET;
+        int has_stellar_tides = local_tidal.stellar_tides || local_tidal.coupled_stellar_spin;
+
+        double t_evap_escape = 1.0e300;
+        if (w->evo.cluster_escape && !escaped) {
+            if (w->evo.evaporation_time_myr > 0.0) {
+                t_evap_escape = t - w->evo.evaporation_time_myr * log(hj_rand_u01(&rng_s));
+            }
+            if (w->evo.cluster_dissolution_myr > 0.0
+                && w->evo.cluster_dissolution_myr < t_evap_escape) {
+                t_evap_escape = w->evo.cluster_dissolution_myr;
+            }
+        }
 
         for (int step = 0; step < w->cfg.max_steps; step++) {
-            double n_tot, sigma_v;
-            hj_cluster_env(&w->cluster, lag, t, &n_tot, &sigma_v);
-            double sigma_rel = sigma_v * HJ_SQRT_2;
-
-            double rate;
+            double t_prev = t;
+            double new_t;
+            double sigma_rel = 0.0;
             double r_p_max = 0.0;
             double theta_foc = 0.0;
-            if (w->enc.flux_weighted_sampling) {
-                r_p_max = w->enc.r_p_max_over_a * a;
-                if (r_p_max < w->enc.r_p_max_floor_au) r_p_max = w->enc.r_p_max_floor_au;
-                else if (r_p_max > w->enc.r_p_max_cap_au) r_p_max = w->enc.r_p_max_cap_au;
-                double m_tot_mean = m1 + m2 + w->enc.m3_mean;
-                theta_foc = (sigma_rel > 0.0)
-                    ? (HJ_G * m_tot_mean / (r_p_max * sigma_rel * sigma_rel))
-                    : 0.0;
-                rate = HJ_RATE_COEFF_PER_AU2 * (r_p_max * r_p_max)
-                     * n_tot * sigma_rel * (1.0 + theta_foc);
-            } else {
-                rate = HJ_ADJUSTED_GAMMA * n_tot * b_scale_sq * sigma_rel;
-            }
+            int will_escape_evap = 0;
 
-            double wt = -log(hj_rand_u01(&rng_s)) / rate;
-            double t_prev = t;
-            double new_t = t + wt;
-            if (new_t > w->cfg.time_total) {
+            if (escaped) {
+                /* System has escaped to the Galactic field: no flybys, only internal physics */
                 new_t = w->cfg.time_total;
+                if (w->evo.host_stellar_evolution && !host_is_remnant) {
+                    double t_rem = hj_ms_lifetime_myr(m1_zams) * 1.12;
+                    if (t_rem > t && t_rem < new_t) {
+                        new_t = t_rem;
+                    }
+                }
+            } else {
+                double n_tot, sigma_v;
+                hj_cluster_env(&w->cluster, lag, t, &n_tot, &sigma_v);
+                sigma_rel = sigma_v * HJ_SQRT_2;
+
+                double rate;
+                if (w->enc.flux_weighted_sampling) {
+                    r_p_max = w->enc.r_p_max_over_a * a;
+                    if (r_p_max < w->enc.r_p_max_floor_au) r_p_max = w->enc.r_p_max_floor_au;
+                    else if (r_p_max > w->enc.r_p_max_cap_au) r_p_max = w->enc.r_p_max_cap_au;
+                    double m_tot_mean = m1 + m2 + w->enc.m3_mean;
+                    theta_foc = (sigma_rel > 0.0)
+                        ? (HJ_G * m_tot_mean / (r_p_max * sigma_rel * sigma_rel))
+                        : 0.0;
+                    rate = HJ_RATE_COEFF_PER_AU2 * (r_p_max * r_p_max)
+                         * n_tot * sigma_rel * (1.0 + theta_foc);
+                } else {
+                    rate = HJ_ADJUSTED_GAMMA * n_tot * b_scale_sq * sigma_rel;
+                }
+
+                double wt = (rate > 0.0)
+                    ? (-log(hj_rand_u01(&rng_s)) / rate)
+                    : (w->cfg.time_total - t);
+                new_t = t + wt;
+                if (w->evo.cluster_escape && t_evap_escape <= new_t
+                    && t_evap_escape <= w->cfg.time_total) {
+                    new_t = t_evap_escape;
+                    will_escape_evap = 1;
+                }
+                if (new_t > w->cfg.time_total) {
+                    new_t = w->cfg.time_total;
+                }
             }
 
             if (comp_active && w->arch.enable_zlk && new_t > t) {
@@ -277,17 +322,39 @@ static void* hj_full_worker_fn(void* arg) {
             }
 
             int tidal_td = 0;
+            double psi_cur = 0.0;
+            if (local_tidal.coupled_stellar_spin) {
+                double sz_c = sz < -1.0 ? -1.0 : (sz > 1.0 ? 1.0 : sz);
+                psi_cur = acos(sz_c);
+            }
             double dt_used = hj_apply_tidal(
-                &e, &a, &r_p, m1, m2, new_t - t, &local_tidal, &w->table, &tidal_td
+                &e, &a, &r_p, &omega_star, &psi_cur,
+                m1, m2, new_t - t, &local_tidal, &w->table, &tidal_td
             );
+            if (local_tidal.coupled_stellar_spin) {
+                double sin_old = sqrt(sx * sx + sy * sy);
+                double sin_new = sin(psi_cur);
+                double cos_new = cos(psi_cur);
+                if (sin_old > 1.0e-15) {
+                    double scale = sin_new / sin_old;
+                    sx *= scale;
+                    sy *= scale;
+                    sz = cos_new;
+                } else {
+                    sx = sin_new;
+                    sy = 0.0;
+                    sz = cos_new;
+                }
+            }
             t = tidal_td ? (t + dt_used) : new_t;
             if (w->tidal.tidal_inflation) {
                 R_td = hj_r_td_from_rp(r_p, m1, m2, w->tidal.eta);
             }
 
-            if (w->evo.radial_diffusion && t > t_prev) {
+            if (!escaped && w->evo.radial_diffusion && t > t_prev) {
                 double n_diff, unused_diff;
                 hj_rand_normal_pair(&rng_s, &n_diff, &unused_diff);
+                int diff_escaped = 0;
                 lag = hj_diffuse_lagrange(
                     lag,
                     t - t_prev,
@@ -296,8 +363,19 @@ static void* hj_full_worker_fn(void* arg) {
                     w->evo.relaxation_time_myr,
                     w->evo.mass_segregation_strength,
                     w->evo.lag_max,
-                    n_diff
+                    n_diff,
+                    w->evo.cluster_escape,
+                    w->evo.escape_lagrange,
+                    &diff_escaped
                 );
+                if (diff_escaped) {
+                    escaped = 1;
+                    escape_time = t;
+                }
+            }
+            if (will_escape_evap && !escaped && !tidal_td) {
+                escaped = 1;
+                escape_time = t;
             }
 
             if (w->evo.host_stellar_evolution && !tidal_td) {
@@ -333,10 +411,13 @@ static void* hj_full_worker_fn(void* arg) {
             }
             code = hj_classify_stop(
                 e, a, t, R_td, R_hj, R_wj, w->cfg.time_total,
-                w->tidal.e_floor, w->tidal.stellar_tides
+                w->tidal.e_floor, has_stellar_tides
             );
             if (code != HJ_STOP_UNSET) {
                 break;
+            }
+            if (escaped) {
+                continue;
             }
 
             double v_inf, b, lan, aop, inc, m3;
@@ -581,7 +662,7 @@ static void* hj_full_worker_fn(void* arg) {
 
             code = hj_classify_stop(
                 e, a, t, R_td, R_hj, R_wj, w->cfg.time_total,
-                local_tidal.e_floor, local_tidal.stellar_tides
+                local_tidal.e_floor, has_stellar_tides
             );
             if (code != HJ_STOP_UNSET) {
                 break;
@@ -594,16 +675,19 @@ static void* hj_full_worker_fn(void* arg) {
         w->r_p_arr[i] = r_p;
         w->m1_final_arr[i] = m1;
         w->lagrange_final_arr[i] = lag;
-        if (w->enc.track_obliquity) {
+        if (w->enc.track_obliquity || local_tidal.coupled_stellar_spin) {
             double sz_c = sz < -1.0 ? -1.0 : (sz > 1.0 ? 1.0 : sz);
             w->obliquity_arr[i] = acos(sz_c);
         }
+        w->omega_star_arr[i] = omega_star;
         w->n_exchanges_arr[i] = n_exchanges;
         w->comp_a_arr[i] = comp_a;
         w->comp_e_arr[i] = comp_e;
         w->comp_inc_arr[i] = comp_inc;
         w->comp_active_arr[i] = (int8_t)comp_active;
         w->n_scatterings_arr[i] = n_scatterings;
+        w->escaped_arr[i] = (int8_t)escaped;
+        w->escape_time_arr[i] = escape_time;
         w->stop_code_arr[i] = (int8_t)code;
         w->stop_time_arr[i] = t;
         w->rng_state_arr[i] = rng_s;
@@ -635,6 +719,11 @@ static inline HJTidalParams hj_unpack_tidal_vec(const double* v) {
         .stellar_tides = (int)v[14],
         .stellar_q_prime = v[15],
         .stellar_radius_exp = v[16],
+        .coupled_stellar_spin = (int)v[17],
+        .magnetic_braking_alpha = v[18],
+        .kraft_mass_msun = v[19],
+        .hot_star_q_prime = v[20],
+        .stellar_gyration = v[21],
     };
     return tp;
 }
@@ -670,6 +759,10 @@ static inline HJEvolutionConfig hj_unpack_evo_vec(const double* v) {
         .lag_max = v[7],
         .host_stellar_evolution = (int)v[8],
         .rgb_max_radius_au = v[9],
+        .cluster_escape = (int)v[10],
+        .evaporation_time_myr = v[11],
+        .cluster_dissolution_myr = v[12],
+        .escape_lagrange = v[13],
     };
     return ev;
 }
@@ -686,6 +779,7 @@ void hj_run_full_simulation(
     double* lagrange_final_arr,
     double* t_arr,
     double* obliquity_arr,
+    double* omega_star_arr,
     int32_t* n_exchanges_arr,
     double* comp_a_arr,
     double* comp_e_arr,
@@ -693,6 +787,8 @@ void hj_run_full_simulation(
     const double* comp_m_arr,
     int8_t* comp_active_arr,
     int32_t* n_scatterings_arr,
+    int8_t* escaped_arr,
+    double* escape_time_arr,
     int8_t* stop_code_arr,
     double* stop_time_arr,
     uint64_t* rng_state_arr,
@@ -703,7 +799,7 @@ void hj_run_full_simulation(
     const int64_t* order_idx,
     int n,
     int cluster_kind,
-    const double* plummer_vec,
+    const double* cluster_vec,
     int tab_n_lag,
     int tab_n_t,
     double tab_lag_min,
@@ -748,6 +844,9 @@ void hj_run_full_simulation(
     pthread_mutex_t lock;
     pthread_mutex_init(&lock, NULL);
 
+    int is_plummer = (cluster_kind == HJ_CLUSTER_PLUMMER && cluster_vec != NULL);
+    int is_dehnen = (cluster_kind == HJ_CLUSTER_DEHNEN && cluster_vec != NULL);
+
     HJFullWorkerArgs args = {
         .e_arr = e_arr,
         .a_arr = a_arr,
@@ -760,6 +859,7 @@ void hj_run_full_simulation(
         .lagrange_final_arr = lagrange_final_arr,
         .t_arr = t_arr,
         .obliquity_arr = obliquity_arr,
+        .omega_star_arr = omega_star_arr,
         .n_exchanges_arr = n_exchanges_arr,
         .comp_a_arr = comp_a_arr,
         .comp_e_arr = comp_e_arr,
@@ -767,6 +867,8 @@ void hj_run_full_simulation(
         .comp_m_arr = comp_m_arr,
         .comp_active_arr = comp_active_arr,
         .n_scatterings_arr = n_scatterings_arr,
+        .escaped_arr = escaped_arr,
+        .escape_time_arr = escape_time_arr,
         .stop_code_arr = stop_code_arr,
         .stop_time_arr = stop_time_arr,
         .rng_state_arr = rng_state_arr,
@@ -781,13 +883,23 @@ void hj_run_full_simulation(
         .cluster = {
             .kind = (HJClusterKind)cluster_kind,
             .plummer = {
-                plummer_vec ? plummer_vec[0] : 0.0,
-                plummer_vec ? plummer_vec[1] : 0.0,
-                plummer_vec ? plummer_vec[2] : 0.0,
-                plummer_vec ? plummer_vec[3] : 0.0,
-                plummer_vec ? plummer_vec[4] : 0.0,
-                plummer_vec ? plummer_vec[5] : 0.0,
-                plummer_vec ? plummer_vec[6] : 0.0,
+                is_plummer ? cluster_vec[0] : 0.0,
+                is_plummer ? cluster_vec[1] : 0.0,
+                is_plummer ? cluster_vec[2] : 0.0,
+                is_plummer ? cluster_vec[3] : 0.0,
+                is_plummer ? cluster_vec[4] : 0.0,
+                is_plummer ? cluster_vec[5] : 0.0,
+                is_plummer ? cluster_vec[6] : 0.0,
+            },
+            .dehnen = {
+                is_dehnen ? cluster_vec[0] : 0.0,
+                is_dehnen ? cluster_vec[1] : 0.0,
+                is_dehnen ? cluster_vec[2] : 0.0,
+                is_dehnen ? cluster_vec[3] : 0.0,
+                is_dehnen ? cluster_vec[4] : 0.0,
+                is_dehnen ? cluster_vec[5] : 0.0,
+                is_dehnen ? cluster_vec[6] : 0.0,
+                is_dehnen ? cluster_vec[7] : 0.0,
             },
             .tab = {
                 tab_n_lag, tab_n_t, tab_lag_min, tab_inv_dlag,
@@ -906,6 +1018,8 @@ void hj_apply_tidal_extended_c(
     double e,
     double a,
     double r_p,
+    double omega_star,
+    double psi,
     double m1,
     double m2,
     double dt_total,
@@ -921,6 +1035,8 @@ void hj_apply_tidal_extended_c(
     double* out_e,
     double* out_a,
     double* out_rp,
+    double* out_omega,
+    double* out_psi,
     double* out_dt_used,
     int* out_hit_td
 ) {
@@ -930,11 +1046,13 @@ void hj_apply_tidal_extended_c(
     };
     int hit_td = 0;
     double dt_used = hj_apply_tidal(
-        &e, &a, &r_p, m1, m2, dt_total, &tp, &tbl, &hit_td
+        &e, &a, &r_p, &omega_star, &psi, m1, m2, dt_total, &tp, &tbl, &hit_td
     );
     *out_e = e;
     *out_a = a;
     *out_rp = r_p;
+    *out_omega = omega_star;
+    *out_psi = psi;
     *out_dt_used = dt_used;
     *out_hit_td = hit_td;
 }

@@ -118,9 +118,10 @@ Beyond the baseline model (single-planet equilibrium tides in a Plummer cluster)
 
 | Module | Physical Processes |
 | :--- | :--- |
-| **`[tides]`** | • Diffusive $f$-mode tides (`chaotic_tides`)<br>• Kelvin–Helmholtz radius feedback (`tidal_inflation`)<br>• Host-star tidal inspiral (`stellar_tides`)<br>• In-encounter 1PN GR &amp; 3D Hut tides (`encounter_gr`, `encounter_tides`) |
+| **`[cluster]`** | • Analytic Plummer &amp; Dehnen/Hernquist/Jaffe spheres (`type = "plummer" \| "dehnen"`)<br>• Michie–King profiles with tidal truncation &amp; core collapse (`type = "king"`)<br>• Elson–Fall–Freeman young cluster profiles (`type = "eff"`) &amp; `hj.TabulatedCluster` |
+| **`[tides]`** | • Diffusive $f$-mode tides (`chaotic_tides`)<br>• Kelvin–Helmholtz radius feedback (`tidal_inflation`)<br>• Host-star tidal inspiral (`stellar_tides`) &amp; coupled spin / magnetic braking / Kraft-break obliquity damping (`coupled_stellar_spin`)<br>• In-encounter 1PN GR &amp; 3D Hut tides (`encounter_gr`, `encounter_tides`) |
 | **`[encounters]`** | • Focusing-weighted adaptive encounter rates (`flux_weighted_sampling`)<br>• Planet exchange onto perturbers (`allow_exchange`)<br>• 3D spin–orbit obliquity $\psi$ (`track_obliquity`)<br>• 2+2 binary perturbers (`binary_fraction`) |
-| **`[evolution]`** | • Time-evolving perturber IMF &amp; remnants (`evolving_perturber_imf`)<br>• Radial relaxation &amp; mass segregation (`radial_diffusion`)<br>• Host RGB/AGB expansion &amp; WD mass loss (`host_stellar_evolution`)<br>• Tabulated cluster profiles (`hj.TabulatedCluster`) |
+| **`[evolution]`** | • Time-evolving perturber IMF &amp; remnants (`evolving_perturber_imf`)<br>• Radial relaxation &amp; mass segregation (`radial_diffusion`)<br>• Cluster evaporation, dissolution &amp; field transition (`cluster_escape`)<br>• Host RGB/AGB expansion &amp; WD mass loss (`host_stellar_evolution`) |
 | **`[architecture]`** | • Giant-planet mass–radius sampling (`sample_planet_mass`, `mass_radius_relation`)<br>• FUV disk truncation (`photoevaporation`)<br>• Two-planet 4-body scattering &amp; GR-quenched ZLK (`companion_fraction`, `enable_zlk`) |
 
 <details>

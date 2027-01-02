@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 from hj import engine
-from hj.cluster import Cluster, Plummer
+from hj.cluster import Cluster, Dehnen, Plummer
 from hj.config import ExperimentConfig, ModelConfig
 from hj.io import allocate_run_dir, runtime_metadata, save_run, write_json_atomic
 from hj.sampling import sample_initial_conditions
@@ -57,6 +57,7 @@ def evolve(
         phase_rng_state=phase_rng.integers(0, 2**64, size=n, dtype=np.uint64),
         config=config,
         plummer_params=cluster._c_params() if isinstance(cluster, Plummer) else None,
+        dehnen_params=cluster._c_params() if isinstance(cluster, Dehnen) else None,
         hybrid_switch=hybrid_switch,
         n_jobs=n_jobs,
         max_steps=_MAX_STEPS,
@@ -154,9 +155,12 @@ def _execute_prepared(
             "a": state.a,
             "r_p": state.r_p,
             "obliquity": state.obliquity,
+            "omega_star": state.omega_star,
             "n_exchanges": state.n_exchanges,
             "companion_survived": state.comp_active.astype(np.int32),
             "n_scatterings": state.n_scatterings,
+            "escaped": state.escaped.astype(np.int32),
+            "escape_time": state.escape_time,
             "stop_code": state.stop_code.astype(np.int32),
             "stop_time": state.stop_time,
         }

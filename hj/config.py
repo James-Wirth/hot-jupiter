@@ -7,7 +7,7 @@ from dataclasses import MISSING, asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, ClassVar, Self
 
-from hj.cluster import Plummer
+from hj.cluster import Cluster, cluster_from_dict
 from hj.types import DAYS_PER_YEAR
 
 __all__ = [
@@ -227,6 +227,14 @@ class TidalConfig(_Section):
     stellar_q_prime: float = 1.0e6
     stellar_radius_exp: float = 0.8
 
+    # Coupled host-star spin evolution, Skumanich magnetic braking & obliquity damping
+    coupled_stellar_spin: bool = False
+    initial_spin_period_days: float = 5.0
+    magnetic_braking_alpha: float = 1.36e-8  # yr^2 rad^-2 Myr^-1 (cool stars)
+    kraft_mass_msun: float = 1.3
+    hot_star_q_prime: float = 1.0e8
+    stellar_gyration: float = 0.07
+
     # In-encounter forces during REBOUND IAS15 integrations
     encounter_gr: bool = False
     encounter_tides: bool = False
@@ -242,12 +250,21 @@ class TidalConfig(_Section):
                 "cooling_time_myr",
                 "binding_kappa",
                 "stellar_q_prime",
+                "initial_spin_period_days",
+                "kraft_mass_msun",
+                "hot_star_q_prime",
+                "stellar_gyration",
             ),
-            nonnegative=("inflation_efficiency", "stellar_radius_exp"),
+            nonnegative=(
+                "inflation_efficiency",
+                "stellar_radius_exp",
+                "magnetic_braking_alpha",
+            ),
             bools=(
                 "chaotic_tides",
                 "tidal_inflation",
                 "stellar_tides",
+                "coupled_stellar_spin",
                 "encounter_gr",
                 "encounter_tides",
             ),
@@ -259,7 +276,12 @@ class TidalConfig(_Section):
 
     @property
     def has_extended_tides(self) -> bool:
-        return self.chaotic_tides or self.tidal_inflation or self.stellar_tides
+        return (
+            self.chaotic_tides
+            or self.tidal_inflation
+            or self.stellar_tides
+            or self.coupled_stellar_spin
+        )
 
     @property
     def has_encounter_forces(self) -> bool:
@@ -344,26 +366,37 @@ class EvolutionConfig(_Section):
     host_stellar_evolution: bool = False
     rgb_max_radius_au: float = 0.5
 
+    # Cluster evaporation & tidal escape to the Galactic field
+    cluster_escape: bool = False
+    evaporation_time_myr: float = 0.0
+    cluster_dissolution_myr: float = 0.0
+    escape_lagrange: float = 0.95
+
     def __post_init__(self) -> None:
         _check_fields(
             self,
             "evolution",
-            positive=("relaxation_time_myr", "rgb_max_radius_au"),
+            positive=("relaxation_time_myr", "rgb_max_radius_au", "escape_lagrange"),
             nonnegative=(
                 "ns_retention_fraction",
                 "bh_retention_fraction",
                 "mass_segregation_strength",
+                "evaporation_time_myr",
+                "cluster_dissolution_myr",
             ),
             bools=(
                 "evolving_perturber_imf",
                 "radial_diffusion",
                 "host_stellar_evolution",
+                "cluster_escape",
             ),
         )
         if self.ns_retention_fraction > 1.0:
             raise ValueError("Require evolution.ns_retention_fraction <= 1")
         if self.bh_retention_fraction > 1.0:
             raise ValueError("Require evolution.bh_retention_fraction <= 1")
+        if self.escape_lagrange >= 1.0:
+            raise ValueError("Require evolution.escape_lagrange < 1")
 
     @property
     def has_extended_evolution(self) -> bool:
@@ -371,6 +404,7 @@ class EvolutionConfig(_Section):
             self.evolving_perturber_imf
             or self.radial_diffusion
             or self.host_stellar_evolution
+            or self.cluster_escape
         )
 
 
@@ -606,7 +640,7 @@ class ExperimentConfig:
     name: str
     time_myr: float  # Myr
     num_systems: int
-    cluster: Plummer
+    cluster: Cluster
     model: ModelConfig
     base_dir: Path = Path("data")
     hybrid_switch: bool = True
@@ -658,7 +692,7 @@ class ExperimentConfig:
         }
         return cls(
             **exp_kwargs,
-            cluster=Plummer.from_dict(data["cluster"]),
+            cluster=cluster_from_dict(data["cluster"]),
             model=model,
             paired=(
                 PairedConfig.from_dict(data["paired"], model.numerics)

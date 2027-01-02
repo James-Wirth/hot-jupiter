@@ -16,9 +16,22 @@ Between encounters, high-eccentricity orbits undergo constant-time-lag planetary
 
 ---
 
+## `[cluster]` — Cluster Structural Profiles
+
+`hot-jupiter` supports four built-in cluster profiles selectable via `[cluster] type = ...` in TOML, plus arbitrary external snapshot grids via `hj.TabulatedCluster`:
+
+| `type` | Class | Description |
+| :--- | :--- | :--- |
+| `"plummer"` (default) | `hj.Plummer` | Time-expanding Plummer sphere with analytic C kernel |
+| `"king"` | `hj.King` | Michie–King (1966) lowered isothermal sphere ($W_0$, $r_c$, true tidal radius $r_t$) with optional core-collapse/post-collapse $W_0(t)$ evolution |
+| `"eff"` | `hj.EFF` | Elson–Fall–Freeman (1987) profile $\rho \propto (1 + r^2/a^2)^{-(\gamma+1)/2}$ ($\gamma > 2$; Plummer is $\gamma = 4$) with optional gas-expulsion expansion |
+| `"dehnen"` | `hj.Dehnen` | Dehnen (1993) cuspy profile $\rho \propto r^{-\gamma}(r + a)^{\gamma-4}$ ($0 \le \gamma < 3$; Hernquist $\gamma = 1$, Jaffe $\gamma = 2$) with analytic C kernel |
+
+---
+
 ## `[tides]` — Tidal & Dissipation Physics
 
-When any extended tidal mechanism is enabled, the engine switches from the $O(1)$ equilibrium-tide table to an adaptive Dormand–Prince 5(4) ODE solver in $(u, \ln a, R_p)$ where $u = \ln(e / \sqrt{1 - e^2})$.
+When any extended tidal mechanism is enabled, the engine switches from the $O(1)$ equilibrium-tide table to an adaptive Dormand–Prince 5(4) ODE solver in $(u, \ln a, R_p, \Omega_*, \psi)$ where $u = \ln(e / \sqrt{1 - e^2})$.
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
@@ -32,15 +45,21 @@ When any extended tidal mechanism is enabled, the engine switches from the $O(1)
 | `binding_kappa` | `0.75` | Structural binding-energy factor |
 | `max_radius_factor` | `3.0` | Upper cap on $R_p / R_{p,0}$ |
 | `stellar_tides` | `false` | Host-star tidal dissipation driving post-circularisation inspiral (Goldreich & Soter 1966; Hut 1981) |
-| `stellar_q_prime` | `1e6` | Modified stellar tidal quality factor $Q'_*$ |
+| `stellar_q_prime` | `1e6` | Modified stellar tidal quality factor $Q'_*$ (cool stars below Kraft break) |
 | `stellar_radius_exp` | `0.8` | Main-sequence mass–radius exponent ($R_* \propto M_*^{\beta}$) |
+| `coupled_stellar_spin` | `false` | Coupled host-star spin $\Omega_*(t)$, Skumanich braking, Kraft-break $Q'_*$, and tidal obliquity damping |
+| `initial_spin_period_days` | `5.0` | Initial host-star rotation period (days) |
+| `magnetic_braking_alpha` | `1.36e-8` | Skumanich braking coefficient $\alpha_{\text{mb}}$ ($\text{yr}^2\,\text{rad}^{-2}\,\text{Myr}^{-1}$, active for $M_* < M_{\text{Kraft}}$) |
+| `kraft_mass_msun` | `1.3` | Kraft-break stellar mass separating cool convective and hot radiative hosts ($M_\odot$) |
+| `hot_star_q_prime` | `1e8` | Modified tidal quality factor $Q'_*$ for hot stars ($M_* \ge M_{\text{Kraft}}$) |
+| `stellar_gyration` | `0.07` | Stellar gyration constant $k_*$ in $I_* = k_* M_* R_*^2$ |
 | `encounter_gr` | `false` | COM-conserving 1PN General Relativity inside REBOUND IAS15 encounters |
 | `encounter_tides` | `false` | 3D Hut (1981) tidal forces inside REBOUND IAS15 encounters |
 
 ### Physical Details
 - **Chaotic $f$-mode tides (`chaotic_tides`):** Gas giants driven to extreme eccentricities ($q \lesssim 4\,R_{\text{td}}$) excite internal $l = m = 2$ $f$-mode oscillations whose phase randomizes across successive pericentre passages. Above the chaos threshold $\Delta\hat{P} \ge \text{chaotic\_threshold}$, orbital energy dissipates orders of magnitude faster than equilibrium tides, self-quenching back into equilibrium circularisation once $a$ shrinks.
 - **Tidal inflation (`tidal_inflation`):** Couples tidal energy deposition to Kelvin–Helmholtz cooling of $R_p(t)$. Inflation accelerates circularisation ($\propto R_p^5$) while simultaneously expanding the tidal disruption radius $R_{\text{td}}(R_p)$, introducing a physical competition between rapid migration and inflation-induced tidal disruption.
-- **Stellar tides (`stellar_tides`):** Tides raised on the host star continue to drain orbital angular momentum over Gyr timescales after a Hot Jupiter forms, driving ultra-short-period planets to inspiral past the Roche limit (`TD`) rather than halting at circularisation.
+- **Stellar tides & coupled spin/obliquity (`stellar_tides`, `coupled_stellar_spin`):** Tides raised on the host star exchange angular momentum with the orbit. With `coupled_stellar_spin = true`, host-star rotation $\Omega_*(t)$ evolves under Skumanich magnetic braking ($\dot{\Omega}_* = -\alpha_{\text{mb}}\Omega_*^3$ for cool stars below `kraft_mass_msun`) and Hut (1981) spin–orbit torques—capturing outward migration around young fast rotators ($P_{\text{orb}} > P_{\text{rot}}$), inward inspiral once the star spins down, and tidal obliquity realignment across the Kraft break.
 - **In-encounter forces (`encounter_gr`, `encounter_tides`):** For close, slow flybys, adds COM-conserving 1PN relativistic precession and 3D Hut (1981) tidal dissipation directly as native C `additional_forces` during the REBOUND IAS15 integration.
 
 ---
@@ -79,12 +98,17 @@ When any extended tidal mechanism is enabled, the engine switches from the $O(1)
 | `mass_segregation_strength` | `0.5` | Mass-segregation drift coefficient |
 | `host_stellar_evolution` | `false` | Host RGB/AGB expansion (engulfment as `TD`) and adiabatic WD mass loss |
 | `rgb_max_radius_au` | `0.5` | Maximum RGB/AGB stellar radius (au) |
+| `cluster_escape` | `false` | Enable escape to the Galactic field (flybys cease while internal physics continues) |
+| `evaporation_time_myr` | `0.0` | Exponential cluster evaporation timescale (Myr; `0.0` disables) |
+| `cluster_dissolution_myr` | `0.0` | Complete cluster dissolution epoch (Myr; `0.0` disables) |
+| `escape_lagrange` | `0.95` | Lagrangian mass fraction boundary for diffusive tidal escape |
 
 ### Physical Details
 - **Evolving perturber IMF (`evolving_perturber_imf`):** Maps zero-age main-sequence perturber draws through main-sequence lifetimes and a white dwarf / neutron star / black hole initial–final mass relation with configurable natal-kick retention fractions, eliminating unphysical late-time massive main-sequence flybys.
 - **Radial diffusion (`radial_diffusion`):** Mixes each planetary system radially via an exact discrete-time Ornstein–Uhlenbeck process in $\mathrm{logit}(L)$ on the relaxation timescale, with mass-segregation drift pulling heavier hosts toward the dense core and lighter hosts outward (`lagrange_final`).
+- **Cluster escape & field transition (`cluster_escape`):** Systems that evaporate (`evaporation_time_myr`), diffuse past `escape_lagrange`, or survive to open-cluster dissolution (`cluster_dissolution_myr`) escape into the Galactic field (`escaped`, `escape_time`): stellar flybys cease while internal tides, spin/obliquity damping, ZLK, and host-star evolution continue to `time_myr`.
 - **Host stellar evolution (`host_stellar_evolution`):** Tracks post-main-sequence RGB/AGB radius expansion—engulfing close planets as `TD`—followed by adiabatic envelope mass loss ($a \to a\,m_{1,\text{old}} / m_{1,\text{rem}}$) onto a compact remnant.
-- **Tabulated cluster profiles (`hj.TabulatedCluster`):** Beyond the analytic Plummer sphere (`hj.Plummer`), `TabulatedCluster` ingests arbitrary `(lagrange, t)` structural grids (e.g., from CMC or MOCCA snapshots) directly into the C engine.
+- **Tabulated cluster profiles (`hj.TabulatedCluster`):** Beyond the built-in Plummer, King, EFF, and Dehnen models, `TabulatedCluster` ingests arbitrary `(lagrange, t)` structural grids (e.g., from CMC or MOCCA snapshots) directly into the C engine.
 
 ---
 

@@ -36,6 +36,13 @@ typedef struct {
     int stellar_tides;
     double stellar_q_prime;
     double stellar_radius_exp;
+
+    /* Coupled host-star spin evolution, magnetic braking & obliquity damping */
+    int coupled_stellar_spin;
+    double magnetic_braking_alpha; /* yr^2 rad^-2 Myr^-1 */
+    double kraft_mass_msun;
+    double hot_star_q_prime;
+    double stellar_gyration;
 } HJTidalParams;
 
 typedef struct {
@@ -51,7 +58,22 @@ typedef struct {
 } HJTidalTable;
 
 static inline int hj_tides_has_extended(const HJTidalParams* tp) {
-    return tp->chaotic_tides || tp->tidal_inflation || tp->stellar_tides;
+    return tp->chaotic_tides || tp->tidal_inflation
+        || tp->stellar_tides || tp->coupled_stellar_spin;
+}
+
+static inline double hj_effective_stellar_q_prime(double m1, const HJTidalParams* tp) {
+    if (tp->coupled_stellar_spin && m1 >= tp->kraft_mass_msun) {
+        return tp->hot_star_q_prime;
+    }
+    return tp->stellar_q_prime;
+}
+
+static inline double hj_effective_mb_alpha(double m1, const HJTidalParams* tp) {
+    if (!tp->coupled_stellar_spin || m1 >= tp->kraft_mass_msun) {
+        return 0.0;
+    }
+    return tp->magnetic_braking_alpha;
 }
 
 static inline double hj_stellar_radius_au(double m1, double radius_exp) {
@@ -170,25 +192,34 @@ static inline void hj_apply_tidal_exact_eq(
 
 /* -------------------------------------------------------------------------
  * Extended coupled tidal ODE:
- *   state y = (u, ln_a, r_p) where u = ln(e / sqrt(1 - e^2)), ln_a = ln(a)
+ *   state y = (u, ln_a, r_p, omega_star, psi)
+ *   where u = ln(e / sqrt(1 - e^2)), ln_a = ln(a), omega_star [rad/yr], psi [rad]
  *   Combines:
  *     1) Hut (1981) planetary equilibrium tides (with live r_p)
  *     2) Dynamical / chaotic f-mode tides (Vick, Lai & Anderson 2019; Wu 2018)
- *     3) Stellar equilibrium tides (Goldreich & Soter 1966; Hut 1981)
+ *     3) Stellar equilibrium tides (Goldreich & Soter 1966; Hut 1981),
+ *        optionally coupled to host-star spin omega_star(t), Skumanich magnetic
+ *        braking, Kraft-break Q'_*, and tidal obliquity realignment psi(t)
  *     4) Tidal inflation & Kelvin-Helmholtz cooling of r_p (Rozner et al. 2022)
  * ------------------------------------------------------------------------- */
+
+#define HJ_OMEGA_STAR_MIN 1.0e-4 /* rad/yr floor to avoid 1/S_* singularity */
 
 static inline void hj_tidal_extended_rhs(
     double u,
     double ln_a,
     double r_p,
+    double omega_star,
+    double psi,
     double m1,
     double m2,
     double r_star,
     const HJTidalParams* tp,
     double* du_dt,
     double* dln_a_dt,
-    double* drp_dt
+    double* drp_dt,
+    double* domega_dt,
+    double* dpsi_dt
 ) {
     double a = exp(ln_a);
     double exp_2u = exp(2.0 * u);
@@ -266,27 +297,65 @@ static inline void hj_tidal_extended_rhs(
         }
     }
 
-    /* 3) Stellar equilibrium tides (Goldreich & Soter 1966; Hut 1981, Omega_* = 0) */
+    /* 3) Stellar equilibrium tides + optional coupled spin/braking/obliquity */
     double dln_a_star = 0.0;
     double du_star = 0.0;
-    if (tp->stellar_tides && tp->stellar_q_prime > 0.0) {
+    double dom = 0.0;
+    double dpsi = 0.0;
+    double q_prime = hj_effective_stellar_q_prime(m1, tp);
+    if ((tp->stellar_tides || tp->coupled_stellar_spin) && q_prime > 0.0 && r_star > 0.0) {
         double rsoa = r_star / a;
         double rsoa2 = rsoa * rsoa;
         double rsoa5 = rsoa2 * rsoa2 * rsoa;
-        double pref = -4.5 * (1.0 / tp->stellar_q_prime) * (m2 / m1) * rsoa5 * n_myr;
+        double pref = -4.5 * (1.0 / q_prime) * (m2 / m1) * rsoa5 * n_myr;
         double e4 = e2 * e2;
         double e6 = e4 * e2;
         double e8 = e4 * e4;
         double f1 = 1.0 + 15.5 * e2 + 31.875 * e4 + 11.5625 * e6 + 0.390625 * e8;
         double f3 = 1.0 + 3.75 * e2 + 1.875 * e4 + 0.078125 * e6;
         double ome2_75 = pow(ome2, 7.5);
-        dln_a_star = pref * f1 / ome2_75;
-        /* du/dt = (1 / (e * (1 - e^2))) * (4.5 * pref * e * f3 / (1 - e^2)^6.5) */
-        du_star = 4.5 * pref * f3 / ome2_75;
+        if (!tp->coupled_stellar_spin) {
+            dln_a_star = pref * f1 / ome2_75;
+            du_star = 4.5 * pref * f3 / ome2_75;
+        } else {
+            double om = omega_star > HJ_OMEGA_STAR_MIN ? omega_star : HJ_OMEGA_STAR_MIN;
+            double om_r = om / n_yr;
+            double cos_psi = cos(psi);
+            double sin_psi = sin(psi);
+            double f2 = 1.0 + 7.5 * e2 + 5.625 * e4 + 0.3125 * e6;
+            double f4 = 1.0 + 1.5 * e2 + 0.125 * e4;
+            double f5 = 1.0 + 3.0 * e2 + 0.375 * e4;
+            double ome2_45 = pow(ome2, 4.5);
+            double ome2_60 = pow(ome2, 6.0);
+            double f2_6 = f2 / ome2_60;
+            double f5_45 = f5 / ome2_45;
+
+            dln_a_star = pref * (f1 / ome2_75 - f2_6 * om_r * cos_psi);
+            du_star = 4.5 * pref * (f3 / ome2_75 - (11.0 / 18.0) * (f4 / ome2_60) * om_r * cos_psi);
+
+            double I_star = tp->stellar_gyration * m1 * r_star * r_star;
+            double L_orb = (m1 * m2 / m12) * sqrt(HJ_G * m12 * a * ome2);
+            double K_tide = -0.5 * pref; /* +9/4 / Q' * (m2/m1) * (R_star/a)^5 * n_myr */
+            double domega_tide = K_tide * (L_orb / I_star)
+                               * (f2_6 * cos_psi - 0.5 * f5_45 * om_r * (1.0 + cos_psi * cos_psi));
+            double alpha_mb = hj_effective_mb_alpha(m1, tp);
+            double domega_mb = -alpha_mb * om * om * om;
+            dom = domega_tide + domega_mb;
+
+            double S_star = I_star * om;
+            dpsi = -K_tide * (L_orb / S_star) * sin_psi
+                 * (f2_6 - 0.5 * f5_45 * om_r * (cos_psi - S_star / L_orb));
+        }
+    } else if (tp->coupled_stellar_spin) {
+        double om = omega_star > HJ_OMEGA_STAR_MIN ? omega_star : HJ_OMEGA_STAR_MIN;
+        double alpha_mb = hj_effective_mb_alpha(m1, tp);
+        dom = -alpha_mb * om * om * om;
     }
 
     *dln_a_dt = dln_a_p + dln_a_star;
     *du_dt = du_p + du_star;
+    *domega_dt = dom;
+    *dpsi_dt = dpsi;
 
     /* 4) Planetary tidal inflation & Kelvin-Helmholtz cooling (Rozner et al. 2022) */
     if (tp->tidal_inflation) {
@@ -304,11 +373,222 @@ static inline void hj_tidal_extended_rhs(
     }
 }
 
-/* Exact O(1) circularized stellar-tide inspiral + exponential radius cooling.
+/* Circular (e = 0) coupled stellar-tide RHS for (ln_a, omega_star, psi). */
+static inline void hj_circular_spin_rhs(
+    double ln_a,
+    double omega_star,
+    double psi,
+    double m1,
+    double m2,
+    double r_star,
+    const HJTidalParams* tp,
+    double* dln_a_dt,
+    double* domega_dt,
+    double* dpsi_dt
+) {
+    double om = omega_star > HJ_OMEGA_STAR_MIN ? omega_star : HJ_OMEGA_STAR_MIN;
+    double alpha_mb = hj_effective_mb_alpha(m1, tp);
+    double domega_mb = -alpha_mb * om * om * om;
+    double q_prime = hj_effective_stellar_q_prime(m1, tp);
+    if (q_prime <= 0.0 || r_star <= 0.0) {
+        *dln_a_dt = 0.0;
+        *domega_dt = domega_mb;
+        *dpsi_dt = 0.0;
+        return;
+    }
+    double a = exp(ln_a);
+    double m12 = m1 + m2;
+    double n_yr = sqrt(HJ_G * m12 / (a * a * a));
+    double n_myr = 1.0e6 * n_yr;
+    double rsoa = r_star / a;
+    double rsoa2 = rsoa * rsoa;
+    double rsoa5 = rsoa2 * rsoa2 * rsoa;
+    double pref = -4.5 * (1.0 / q_prime) * (m2 / m1) * rsoa5 * n_myr;
+    double om_r = om / n_yr;
+    double cos_psi = cos(psi);
+    double sin_psi = sin(psi);
+
+    *dln_a_dt = pref * (1.0 - om_r * cos_psi);
+    double I_star = tp->stellar_gyration * m1 * r_star * r_star;
+    double L_orb = (m1 * m2 / m12) * sqrt(HJ_G * m12 * a);
+    double K_tide = -0.5 * pref;
+    double S_star = I_star * om;
+    *domega_dt = K_tide * (L_orb / I_star)
+               * (cos_psi - 0.5 * om_r * (1.0 + cos_psi * cos_psi))
+               + domega_mb;
+    *dpsi_dt = -K_tide * (L_orb / S_star) * sin_psi
+             * (1.0 - 0.5 * om_r * (cos_psi - S_star / L_orb));
+}
+
+/* Adaptive DP54 integrator for circularized coupled stellar-tide + spin + obliquity ODE. */
+static inline double hj_apply_circular_coupled_spin(
+    double* a_io,
+    double* r_p_io,
+    double* omega_io,
+    double* psi_io,
+    double m1,
+    double m2,
+    double r_star,
+    double dt_total,
+    const HJTidalParams* tp,
+    int* hit_td_out
+) {
+    if (hit_td_out) *hit_td_out = 0;
+    if (dt_total <= 0.0) return 0.0;
+
+    double a = *a_io;
+    double r_p0_init = *r_p_io;
+    double om = *omega_io > HJ_OMEGA_STAR_MIN ? *omega_io : HJ_OMEGA_STAR_MIN;
+    double psi = *psi_io;
+    if (psi < 0.0) psi = 0.0;
+    else if (psi > M_PI) psi = M_PI;
+
+    if (a <= hj_r_td_from_rp(r_p0_init, m1, m2, tp->eta)) {
+        if (hit_td_out) *hit_td_out = 1;
+        return 0.0;
+    }
+
+    double ln_a = log(a);
+    const double rtol = 1.0e-8;
+    const double atol = 1.0e-11;
+    const int max_substeps = 20000;
+
+    const double a21 = 1.0 / 5.0;
+    const double a31 = 3.0 / 40.0, a32 = 9.0 / 40.0;
+    const double a41 = 44.0 / 45.0, a42 = -56.0 / 15.0, a43 = 32.0 / 9.0;
+    const double a51 = 19372.0 / 6561.0, a52 = -25360.0 / 2187.0,
+                 a53 = 64448.0 / 6561.0, a54 = -212.0 / 729.0;
+    const double a61 = 9017.0 / 3168.0, a62 = -355.0 / 33.0,
+                 a63 = 46732.0 / 5247.0, a64 = 49.0 / 176.0, a65 = -5103.0 / 18656.0;
+    const double b1 = 35.0 / 384.0, b3 = 500.0 / 1113.0, b4 = 125.0 / 192.0,
+                 b5 = -2187.0 / 6784.0, b6 = 11.0 / 84.0;
+    const double e1 = 71.0 / 57600.0, e3 = -71.0 / 16695.0, e4 = 71.0 / 1920.0,
+                 e5 = -17253.0 / 339200.0, e6 = 22.0 / 525.0, e7 = -1.0 / 40.0;
+
+    double k1_a, k1_o, k1_p;
+    hj_circular_spin_rhs(ln_a, om, psi, m1, m2, r_star, tp, &k1_a, &k1_o, &k1_p);
+
+    double t_elapsed = 0.0;
+    double h = dt_total;
+    double rate0 = fmax(fabs(k1_a), fmax(fabs(k1_o) / fmax(om, 1.0), fabs(k1_p)));
+    if (rate0 * h > 0.1) {
+        h = 0.1 / rate0;
+    }
+
+    for (int step = 0; step < max_substeps && t_elapsed < dt_total; step++) {
+        double dt_rem = dt_total - t_elapsed;
+        if (h > dt_rem) h = dt_rem;
+        if (h <= 1.0e-15 * dt_total) break;
+
+        double k2_a, k2_o, k2_p;
+        hj_circular_spin_rhs(
+            ln_a + h * a21 * k1_a, om + h * a21 * k1_o, psi + h * a21 * k1_p,
+            m1, m2, r_star, tp, &k2_a, &k2_o, &k2_p
+        );
+        double k3_a, k3_o, k3_p;
+        hj_circular_spin_rhs(
+            ln_a + h * (a31 * k1_a + a32 * k2_a),
+            om + h * (a31 * k1_o + a32 * k2_o),
+            psi + h * (a31 * k1_p + a32 * k2_p),
+            m1, m2, r_star, tp, &k3_a, &k3_o, &k3_p
+        );
+        double k4_a, k4_o, k4_p;
+        hj_circular_spin_rhs(
+            ln_a + h * (a41 * k1_a + a42 * k2_a + a43 * k3_a),
+            om + h * (a41 * k1_o + a42 * k2_o + a43 * k3_o),
+            psi + h * (a41 * k1_p + a42 * k2_p + a43 * k3_p),
+            m1, m2, r_star, tp, &k4_a, &k4_o, &k4_p
+        );
+        double k5_a, k5_o, k5_p;
+        hj_circular_spin_rhs(
+            ln_a + h * (a51 * k1_a + a52 * k2_a + a53 * k3_a + a54 * k4_a),
+            om + h * (a51 * k1_o + a52 * k2_o + a53 * k3_o + a54 * k4_o),
+            psi + h * (a51 * k1_p + a52 * k2_p + a53 * k3_p + a54 * k4_p),
+            m1, m2, r_star, tp, &k5_a, &k5_o, &k5_p
+        );
+        double k6_a, k6_o, k6_p;
+        hj_circular_spin_rhs(
+            ln_a + h * (a61 * k1_a + a62 * k2_a + a63 * k3_a + a64 * k4_a + a65 * k5_a),
+            om + h * (a61 * k1_o + a62 * k2_o + a63 * k3_o + a64 * k4_o + a65 * k5_o),
+            psi + h * (a61 * k1_p + a62 * k2_p + a63 * k3_p + a64 * k4_p + a65 * k5_p),
+            m1, m2, r_star, tp, &k6_a, &k6_o, &k6_p
+        );
+
+        double ln_a_new = ln_a + h * (b1 * k1_a + b3 * k3_a + b4 * k4_a + b5 * k5_a + b6 * k6_a);
+        double om_new = om + h * (b1 * k1_o + b3 * k3_o + b4 * k4_o + b5 * k5_o + b6 * k6_o);
+        double psi_new = psi + h * (b1 * k1_p + b3 * k3_p + b4 * k4_p + b5 * k5_p + b6 * k6_p);
+
+        if (!isfinite(ln_a_new) || !isfinite(om_new) || !isfinite(psi_new) || ln_a_new < -25.0) {
+            h *= 0.25;
+            continue;
+        }
+        if (om_new < HJ_OMEGA_STAR_MIN) om_new = HJ_OMEGA_STAR_MIN;
+        if (psi_new < 0.0) psi_new = 0.0;
+        else if (psi_new > M_PI) psi_new = M_PI;
+
+        double k7_a, k7_o, k7_p;
+        hj_circular_spin_rhs(ln_a_new, om_new, psi_new, m1, m2, r_star, tp, &k7_a, &k7_o, &k7_p);
+
+        double err_a = h * (e1 * k1_a + e3 * k3_a + e4 * k4_a + e5 * k5_a + e6 * k6_a + e7 * k7_a);
+        double err_o = h * (e1 * k1_o + e3 * k3_o + e4 * k4_o + e5 * k5_o + e6 * k6_o + e7 * k7_o);
+        double err_p = h * (e1 * k1_p + e3 * k3_p + e4 * k4_p + e5 * k5_p + e6 * k6_p + e7 * k7_p);
+
+        double sc_a = atol + rtol * fmax(fabs(ln_a), fabs(ln_a_new));
+        double sc_o = atol + rtol * fmax(fabs(om), fabs(om_new));
+        double sc_p = atol + rtol * fmax(fabs(psi), fabs(psi_new));
+        double err_norm = fmax(fabs(err_a) / sc_a, fmax(fabs(err_o) / sc_o, fabs(err_p) / sc_p));
+
+        if (err_norm <= 1.0) {
+            t_elapsed += h;
+            ln_a = ln_a_new;
+            om = om_new;
+            psi = psi_new;
+            k1_a = k7_a;
+            k1_o = k7_o;
+            k1_p = k7_p;
+
+            double r_p_cur = (tp->tidal_inflation && r_p0_init > tp->r_p0)
+                ? (tp->r_p0 + (r_p0_init - tp->r_p0) * exp(-t_elapsed / tp->cooling_time_myr))
+                : r_p0_init;
+            double a_cur = exp(ln_a);
+            if (a_cur <= hj_r_td_from_rp(r_p_cur, m1, m2, tp->eta)) {
+                *a_io = a_cur;
+                *r_p_io = r_p_cur;
+                *omega_io = om;
+                *psi_io = psi;
+                if (hit_td_out) *hit_td_out = 1;
+                return t_elapsed;
+            }
+
+            double fac = (err_norm == 0.0) ? 5.0 : 0.9 * pow(err_norm, -0.2);
+            if (fac > 5.0) fac = 5.0;
+            else if (fac < 0.2) fac = 0.2;
+            h *= fac;
+        } else {
+            double fac = 0.9 * pow(err_norm, -0.25);
+            if (fac < 0.1) fac = 0.1;
+            else if (fac > 0.5) fac = 0.5;
+            h *= fac;
+        }
+    }
+
+    *a_io = exp(ln_a);
+    if (tp->tidal_inflation && r_p0_init > tp->r_p0) {
+        *r_p_io = tp->r_p0 + (r_p0_init - tp->r_p0) * exp(-t_elapsed / tp->cooling_time_myr);
+    }
+    *omega_io = om;
+    *psi_io = psi;
+    return t_elapsed;
+}
+
+/* Exact O(1) circularized stellar-tide inspiral + exponential radius cooling
+ * (dispatches to circular DP54 when coupled_stellar_spin is enabled).
  * Returns the elapsed time used (<= dt_rem; < dt_rem if tidal disruption occurs). */
 static inline double hj_apply_circular_stellar_tides(
     double* a_io,
     double* r_p_io,
+    double* omega_io,
+    double* psi_io,
     double m1,
     double m2,
     double r_star,
@@ -316,6 +596,12 @@ static inline double hj_apply_circular_stellar_tides(
     const HJTidalParams* tp,
     int* hit_td_out
 ) {
+    if (tp->coupled_stellar_spin) {
+        return hj_apply_circular_coupled_spin(
+            a_io, r_p_io, omega_io, psi_io, m1, m2, r_star, dt_rem, tp, hit_td_out
+        );
+    }
+
     double a = *a_io;
     double r_p = *r_p_io;
     if (dt_rem <= 0.0) {
@@ -374,6 +660,8 @@ static inline double hj_apply_tidal_extended(
     double* e_io,
     double* a_io,
     double* r_p_io,
+    double* omega_io,
+    double* psi_io,
     double m1,
     double m2,
     double dt_total,
@@ -384,12 +672,21 @@ static inline double hj_apply_tidal_extended(
     double e = *e_io;
     double a = *a_io;
     double r_p = tp->tidal_inflation ? *r_p_io : tp->r_p0;
+    double om = (tp->coupled_stellar_spin && omega_io) ? *omega_io : 0.0;
+    double psi = (tp->coupled_stellar_spin && psi_io) ? *psi_io : 0.0;
+    if (tp->coupled_stellar_spin) {
+        if (om < HJ_OMEGA_STAR_MIN) om = HJ_OMEGA_STAR_MIN;
+        if (psi < 0.0) psi = 0.0;
+        else if (psi > M_PI) psi = M_PI;
+    }
 
     if (dt_total <= 0.0 || e >= 1.0 || a <= 0.0) {
         return 0.0;
     }
 
-    double r_star = tp->stellar_tides ? hj_stellar_radius_au(m1, tp->stellar_radius_exp) : 0.0;
+    double r_star = (tp->stellar_tides || tp->coupled_stellar_spin)
+        ? hj_stellar_radius_au(m1, tp->stellar_radius_exp)
+        : 0.0;
     double r_p_max = tp->r_p0 * tp->max_radius_factor;
 
     /* Already tidally disrupted? */
@@ -398,11 +695,16 @@ static inline double hj_apply_tidal_extended(
         return 0.0;
     }
 
-    /* Already circularized: use exact O(1) circular stellar-tide solver */
+    /* Already circularized: use circular stellar-tide / coupled-spin solver */
     if (e <= tp->e_floor) {
-        return hj_apply_circular_stellar_tides(
-            a_io, r_p_io, m1, m2, r_star, dt_total, tp, hit_td_out
+        double dt_c = hj_apply_circular_stellar_tides(
+            a_io, r_p_io, &om, &psi, m1, m2, r_star, dt_total, tp, hit_td_out
         );
+        if (tp->coupled_stellar_spin) {
+            if (omega_io) *omega_io = om;
+            if (psi_io) *psi_io = psi;
+        }
+        return dt_c;
     }
 
     double u = log(e / sqrt(1.0 - e * e));
@@ -429,13 +731,19 @@ static inline double hj_apply_tidal_extended(
     const double e1 = 71.0 / 57600.0, e3 = -71.0 / 16695.0, e4 = 71.0 / 1920.0,
                  e5 = -17253.0 / 339200.0, e6 = 22.0 / 525.0, e7 = -1.0 / 40.0;
 
-    double k1_u, k1_a, k1_r;
-    hj_tidal_extended_rhs(u, ln_a, r_p, m1, m2, r_star, tp, &k1_u, &k1_a, &k1_r);
+    double k1_u, k1_a, k1_r, k1_o, k1_p;
+    hj_tidal_extended_rhs(
+        u, ln_a, r_p, om, psi, m1, m2, r_star, tp,
+        &k1_u, &k1_a, &k1_r, &k1_o, &k1_p
+    );
 
     /* Initial step-size safeguard if derivatives are large */
     double rate0 = fmax(fabs(k1_u), fabs(k1_a));
     if (tp->tidal_inflation && r_p > 0.0) {
         rate0 = fmax(rate0, fabs(k1_r) / r_p);
+    }
+    if (tp->coupled_stellar_spin) {
+        rate0 = fmax(rate0, fmax(fabs(k1_o) / fmax(om, 1.0), fabs(k1_p)));
     }
     if (rate0 * h > 0.1) {
         h = 0.1 / rate0;
@@ -448,51 +756,64 @@ static inline double hj_apply_tidal_extended(
             break;
         }
 
-        double k2_u, k2_a, k2_r;
+        double k2_u, k2_a, k2_r, k2_o, k2_p;
         hj_tidal_extended_rhs(
             u + h * a21 * k1_u,
             ln_a + h * a21 * k1_a,
             r_p + h * a21 * k1_r,
-            m1, m2, r_star, tp, &k2_u, &k2_a, &k2_r
+            om + h * a21 * k1_o,
+            psi + h * a21 * k1_p,
+            m1, m2, r_star, tp, &k2_u, &k2_a, &k2_r, &k2_o, &k2_p
         );
 
-        double k3_u, k3_a, k3_r;
+        double k3_u, k3_a, k3_r, k3_o, k3_p;
         hj_tidal_extended_rhs(
             u + h * (a31 * k1_u + a32 * k2_u),
             ln_a + h * (a31 * k1_a + a32 * k2_a),
             r_p + h * (a31 * k1_r + a32 * k2_r),
-            m1, m2, r_star, tp, &k3_u, &k3_a, &k3_r
+            om + h * (a31 * k1_o + a32 * k2_o),
+            psi + h * (a31 * k1_p + a32 * k2_p),
+            m1, m2, r_star, tp, &k3_u, &k3_a, &k3_r, &k3_o, &k3_p
         );
 
-        double k4_u, k4_a, k4_r;
+        double k4_u, k4_a, k4_r, k4_o, k4_p;
         hj_tidal_extended_rhs(
             u + h * (a41 * k1_u + a42 * k2_u + a43 * k3_u),
             ln_a + h * (a41 * k1_a + a42 * k2_a + a43 * k3_a),
             r_p + h * (a41 * k1_r + a42 * k2_r + a43 * k3_r),
-            m1, m2, r_star, tp, &k4_u, &k4_a, &k4_r
+            om + h * (a41 * k1_o + a42 * k2_o + a43 * k3_o),
+            psi + h * (a41 * k1_p + a42 * k2_p + a43 * k3_p),
+            m1, m2, r_star, tp, &k4_u, &k4_a, &k4_r, &k4_o, &k4_p
         );
 
-        double k5_u, k5_a, k5_r;
+        double k5_u, k5_a, k5_r, k5_o, k5_p;
         hj_tidal_extended_rhs(
             u + h * (a51 * k1_u + a52 * k2_u + a53 * k3_u + a54 * k4_u),
             ln_a + h * (a51 * k1_a + a52 * k2_a + a53 * k3_a + a54 * k4_a),
             r_p + h * (a51 * k1_r + a52 * k2_r + a53 * k3_r + a54 * k4_r),
-            m1, m2, r_star, tp, &k5_u, &k5_a, &k5_r
+            om + h * (a51 * k1_o + a52 * k2_o + a53 * k3_o + a54 * k4_o),
+            psi + h * (a51 * k1_p + a52 * k2_p + a53 * k3_p + a54 * k4_p),
+            m1, m2, r_star, tp, &k5_u, &k5_a, &k5_r, &k5_o, &k5_p
         );
 
-        double k6_u, k6_a, k6_r;
+        double k6_u, k6_a, k6_r, k6_o, k6_p;
         hj_tidal_extended_rhs(
             u + h * (a61 * k1_u + a62 * k2_u + a63 * k3_u + a64 * k4_u + a65 * k5_u),
             ln_a + h * (a61 * k1_a + a62 * k2_a + a63 * k3_a + a64 * k4_a + a65 * k5_a),
             r_p + h * (a61 * k1_r + a62 * k2_r + a63 * k3_r + a64 * k4_r + a65 * k5_r),
-            m1, m2, r_star, tp, &k6_u, &k6_a, &k6_r
+            om + h * (a61 * k1_o + a62 * k2_o + a63 * k3_o + a64 * k4_o + a65 * k5_o),
+            psi + h * (a61 * k1_p + a62 * k2_p + a63 * k3_p + a64 * k4_p + a65 * k5_p),
+            m1, m2, r_star, tp, &k6_u, &k6_a, &k6_r, &k6_o, &k6_p
         );
 
         double u_new = u + h * (b1 * k1_u + b3 * k3_u + b4 * k4_u + b5 * k5_u + b6 * k6_u);
         double ln_a_new = ln_a + h * (b1 * k1_a + b3 * k3_a + b4 * k4_a + b5 * k5_a + b6 * k6_a);
         double r_p_new = r_p + h * (b1 * k1_r + b3 * k3_r + b4 * k4_r + b5 * k5_r + b6 * k6_r);
+        double om_new = om + h * (b1 * k1_o + b3 * k3_o + b4 * k4_o + b5 * k5_o + b6 * k6_o);
+        double psi_new = psi + h * (b1 * k1_p + b3 * k3_p + b4 * k4_p + b5 * k5_p + b6 * k6_p);
 
-        if (!isfinite(u_new) || !isfinite(ln_a_new) || !isfinite(r_p_new) || ln_a_new < -25.0) {
+        if (!isfinite(u_new) || !isfinite(ln_a_new) || !isfinite(r_p_new)
+            || !isfinite(om_new) || !isfinite(psi_new) || ln_a_new < -25.0) {
             h *= 0.25;
             continue;
         }
@@ -502,14 +823,28 @@ static inline double hj_apply_tidal_extended(
         } else {
             r_p_new = tp->r_p0;
         }
+        if (tp->coupled_stellar_spin) {
+            if (om_new < HJ_OMEGA_STAR_MIN) om_new = HJ_OMEGA_STAR_MIN;
+            if (psi_new < 0.0) psi_new = 0.0;
+            else if (psi_new > M_PI) psi_new = M_PI;
+        }
 
-        double k7_u, k7_a, k7_r;
-        hj_tidal_extended_rhs(u_new, ln_a_new, r_p_new, m1, m2, r_star, tp, &k7_u, &k7_a, &k7_r);
+        double k7_u, k7_a, k7_r, k7_o, k7_p;
+        hj_tidal_extended_rhs(
+            u_new, ln_a_new, r_p_new, om_new, psi_new, m1, m2, r_star, tp,
+            &k7_u, &k7_a, &k7_r, &k7_o, &k7_p
+        );
 
         double err_u = h * (e1 * k1_u + e3 * k3_u + e4 * k4_u + e5 * k5_u + e6 * k6_u + e7 * k7_u);
         double err_a = h * (e1 * k1_a + e3 * k3_a + e4 * k4_a + e5 * k5_a + e6 * k6_a + e7 * k7_a);
         double err_r = tp->tidal_inflation
             ? h * (e1 * k1_r + e3 * k3_r + e4 * k4_r + e5 * k5_r + e6 * k6_r + e7 * k7_r)
+            : 0.0;
+        double err_o = tp->coupled_stellar_spin
+            ? h * (e1 * k1_o + e3 * k3_o + e4 * k4_o + e5 * k5_o + e6 * k6_o + e7 * k7_o)
+            : 0.0;
+        double err_p = tp->coupled_stellar_spin
+            ? h * (e1 * k1_p + e3 * k3_p + e4 * k4_p + e5 * k5_p + e6 * k6_p + e7 * k7_p)
             : 0.0;
 
         double sc_u = atol + rtol * fmax(fabs(u), fabs(u_new));
@@ -519,6 +854,11 @@ static inline double hj_apply_tidal_extended(
         if (tp->tidal_inflation) {
             err_norm = fmax(err_norm, fabs(err_r) / sc_r);
         }
+        if (tp->coupled_stellar_spin) {
+            double sc_o = atol + rtol * fmax(fabs(om), fabs(om_new));
+            double sc_p = atol + rtol * fmax(fabs(psi), fabs(psi_new));
+            err_norm = fmax(err_norm, fmax(fabs(err_o) / sc_o, fabs(err_p) / sc_p));
+        }
 
         if (err_norm <= 1.0) {
             /* Step accepted */
@@ -526,9 +866,13 @@ static inline double hj_apply_tidal_extended(
             u = u_new;
             ln_a = ln_a_new;
             r_p = r_p_new;
+            om = om_new;
+            psi = psi_new;
             k1_u = k7_u;
             k1_a = k7_a;
             k1_r = k7_r;
+            k1_o = k7_o;
+            k1_p = k7_p;
 
             /* Check tidal disruption with live r_p */
             double a_cur = exp(ln_a);
@@ -539,6 +883,10 @@ static inline double hj_apply_tidal_extended(
                 *e_io = e_cur;
                 *a_io = a_cur;
                 *r_p_io = r_p;
+                if (tp->coupled_stellar_spin) {
+                    if (omega_io) *omega_io = om;
+                    if (psi_io) *psi_io = psi;
+                }
                 if (hit_td_out) *hit_td_out = 1;
                 return t_elapsed;
             }
@@ -548,10 +896,16 @@ static inline double hj_apply_tidal_extended(
                 *e_io = tp->e_floor;
                 *a_io = a_cur;
                 *r_p_io = r_p;
-                if (t_elapsed < dt_total && (tp->stellar_tides || tp->tidal_inflation)) {
+                if (t_elapsed < dt_total
+                    && (tp->stellar_tides || tp->coupled_stellar_spin || tp->tidal_inflation)) {
                     t_elapsed += hj_apply_circular_stellar_tides(
-                        a_io, r_p_io, m1, m2, r_star, dt_total - t_elapsed, tp, hit_td_out
+                        a_io, r_p_io, &om, &psi, m1, m2, r_star,
+                        dt_total - t_elapsed, tp, hit_td_out
                     );
+                }
+                if (tp->coupled_stellar_spin) {
+                    if (omega_io) *omega_io = om;
+                    if (psi_io) *psi_io = psi;
                 }
                 return t_elapsed;
             }
@@ -571,6 +925,10 @@ static inline double hj_apply_tidal_extended(
     *e_io = 1.0 / sqrt(1.0 + exp(-2.0 * u));
     *a_io = exp(ln_a);
     *r_p_io = r_p;
+    if (tp->coupled_stellar_spin) {
+        if (omega_io) *omega_io = om;
+        if (psi_io) *psi_io = psi;
+    }
     return t_elapsed;
 }
 
@@ -580,6 +938,8 @@ static inline double hj_apply_tidal(
     double* e_io,
     double* a_io,
     double* r_p_io,
+    double* omega_io,
+    double* psi_io,
     double m1,
     double m2,
     double dt_total,
@@ -592,7 +952,9 @@ static inline double hj_apply_tidal(
         hj_apply_tidal_exact_eq(e_io, a_io, m1, m2, dt_total, tp, tbl);
         return dt_total;
     }
-    return hj_apply_tidal_extended(e_io, a_io, r_p_io, m1, m2, dt_total, tp, hit_td_out);
+    return hj_apply_tidal_extended(
+        e_io, a_io, r_p_io, omega_io, psi_io, m1, m2, dt_total, tp, hit_td_out
+    );
 }
 
 #endif /* HJ_ENGINE_TIDES_H */

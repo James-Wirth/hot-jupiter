@@ -75,11 +75,13 @@ _DEFAULT_NUMERICS = NumericalSettings()
 _DEFAULT_TIDES = TidalConfig()
 
 _FULL_SIM_ARGTYPES = [
-    *([_DP] * 11),
+    *([_DP] * 12),
     _I32P,
     *([_DP] * 4),
     _I8P,
     _I32P,
+    _I8P,
+    _DP,
     _I8P,
     _DP,
     _U64P,
@@ -318,12 +320,12 @@ def _load_library() -> ctypes.CDLL | None:
         lib.hj_apply_tidal_c.restype = None
 
         lib.hj_apply_tidal_extended_c.argtypes = [
-            *([_D] * 6),
+            *([_D] * 8),
             _DP,
             *([_D] * 4),
             *([_DP] * 3),
             _I,
-            *([_DP] * 4),
+            *([_DP] * 6),
             ctypes.POINTER(_I),
         ]
         lib.hj_apply_tidal_extended_c.restype = None
@@ -430,6 +432,11 @@ def _pack_tidal_vec(
             float(int(tides.stellar_tides)),
             tides.stellar_q_prime,
             tides.stellar_radius_exp,
+            float(int(tides.coupled_stellar_spin)),
+            tides.magnetic_braking_alpha,
+            tides.kraft_mass_msun,
+            tides.hot_star_q_prime,
+            tides.stellar_gyration,
         ],
         dtype=np.float64,
     )
@@ -500,6 +507,10 @@ def _pack_evo_vec(
             lag_max,
             float(int(evo.host_stellar_evolution)),
             evo.rgb_max_radius_au,
+            float(int(evo.cluster_escape)),
+            evo.evaporation_time_myr,
+            evo.cluster_dissolution_myr,
+            evo.escape_lagrange,
         ],
         dtype=np.float64,
     )
@@ -514,6 +525,7 @@ def run_full_simulation(
     config: ModelConfig,
     *,
     plummer_params: tuple[float, ...] | None = None,
+    dehnen_params: tuple[float, ...] | None = None,
     hybrid_switch: bool,
     n_jobs: int = -1,
     max_steps: int = 1_000_000,
@@ -526,14 +538,21 @@ def run_full_simulation(
     dp = lambda a: a.ctypes.data_as(_DP)  # noqa: E731
     if plummer_params is not None:
         cluster_kind = 0
-        plummer_vec = np.asarray(plummer_params, dtype=np.float64)
-        plummer_ptr = dp(plummer_vec)
+        cluster_vec = np.asarray(plummer_params, dtype=np.float64)
+        cluster_ptr = dp(cluster_vec)
+        n_lag = n_t = 0
+        lag_min = inv_dlag = t_min = inv_dt = 0.0
+        n_tot_ptr = sigma_v_ptr = _DP()
+    elif dehnen_params is not None:
+        cluster_kind = 2
+        cluster_vec = np.asarray(dehnen_params, dtype=np.float64)
+        cluster_ptr = dp(cluster_vec)
         n_lag = n_t = 0
         lag_min = inv_dlag = t_min = inv_dt = 0.0
         n_tot_ptr = sigma_v_ptr = _DP()
     else:
         cluster_kind = 1
-        plummer_ptr = _DP()
+        cluster_ptr = _DP()
         (
             n_lag,
             n_t,
@@ -584,6 +603,7 @@ def run_full_simulation(
         dp(state.lagrange_final),
         dp(state.t),
         dp(state.obliquity),
+        dp(state.omega_star),
         state.n_exchanges.ctypes.data_as(_I32P),
         dp(state.comp_a),
         dp(state.comp_e),
@@ -591,6 +611,8 @@ def run_full_simulation(
         dp(state.comp_m),
         state.comp_active.ctypes.data_as(_I8P),
         state.n_scatterings.ctypes.data_as(_I32P),
+        state.escaped.ctypes.data_as(_I8P),
+        dp(state.escape_time),
         state.stop_code.ctypes.data_as(_I8P),
         dp(state.stop_time),
         rng_state.ctypes.data_as(_U64P),
@@ -601,7 +623,7 @@ def run_full_simulation(
         order_idx.ctypes.data_as(_I64P),
         n,
         cluster_kind,
-        plummer_ptr,
+        cluster_ptr,
         n_lag,
         n_t,
         lag_min,
@@ -730,6 +752,8 @@ def apply_tidal_extended(
     dt_total: float,
     *,
     r_p: float | None = None,
+    omega_star: float = 0.0,
+    obliquity: float = 0.0,
     planet: PlanetConfig | None = None,
     stopping: StoppingConfig | None = None,
     tides: TidalConfig | None = None,
@@ -741,12 +765,14 @@ def apply_tidal_extended(
     tbl = default_tidal_table() if table is None else table
     tidal_vec = _pack_tidal_vec(pl, st, td)
     r_p_in = pl.radius if r_p is None else float(r_p)
-    out_e, out_a, out_rp, out_dt = _D(), _D(), _D(), _D()
+    out_e, out_a, out_rp, out_om, out_psi, out_dt = _D(), _D(), _D(), _D(), _D(), _D()
     out_td = _I()
     _require_lib().hj_apply_tidal_extended_c(
         float(e),
         float(a),
         r_p_in,
+        float(omega_star),
+        float(obliquity),
         float(m1),
         float(m2),
         float(dt_total),
@@ -762,6 +788,8 @@ def apply_tidal_extended(
         ctypes.byref(out_e),
         ctypes.byref(out_a),
         ctypes.byref(out_rp),
+        ctypes.byref(out_om),
+        ctypes.byref(out_psi),
         ctypes.byref(out_dt),
         ctypes.byref(out_td),
     )
@@ -769,6 +797,8 @@ def apply_tidal_extended(
         "e": float(out_e.value),
         "a": float(out_a.value),
         "r_p": float(out_rp.value),
+        "omega_star": float(out_om.value),
+        "obliquity": float(out_psi.value),
         "dt_used": float(out_dt.value),
         "hit_td": bool(out_td.value),
     }

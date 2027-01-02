@@ -17,6 +17,7 @@
 typedef enum {
     HJ_CLUSTER_PLUMMER = 0,
     HJ_CLUSTER_TABULATED = 1,
+    HJ_CLUSTER_DEHNEN = 2,
 } HJClusterKind;
 
 typedef struct {
@@ -28,6 +29,17 @@ typedef struct {
     double m1;
     double t_age;
 } HJPlummerParams;
+
+typedef struct {
+    double m0;
+    double m1;
+    double a0;
+    double a1;
+    double gamma;
+    double inv_m_avg_e6;
+    double t_age;
+    double t_exp;
+} HJDehnenParams;
 
 typedef struct {
     int n_lag;
@@ -43,6 +55,7 @@ typedef struct {
 typedef struct {
     HJClusterKind kind;
     HJPlummerParams plummer;
+    HJDehnenParams dehnen;
     HJTabulatedCluster tab;
 } HJCluster;
 
@@ -133,6 +146,79 @@ static inline void hj_tabulated_env(
              + w10 * tab->sigma_v_grid[idx10] + w11 * tab->sigma_v_grid[idx11];
 }
 
+static inline void hj_dehnen_env(
+    const HJDehnenParams* p,
+    double lagrange,
+    double t,
+    double* n_tot,
+    double* sigma_v
+) {
+    double t_pos = t > 0.0 ? t : 0.0;
+    double frac = (p->t_age > 0.0) ? (t_pos / p->t_age) : 0.0;
+    if (frac > 1.0) frac = 1.0;
+
+    double a_t;
+    if (p->a1 == p->a0) {
+        a_t = p->a0;
+    } else if (p->t_exp > 0.0) {
+        a_t = p->a0 + (p->a1 - p->a0) * (1.0 - exp(-t_pos / p->t_exp));
+    } else {
+        a_t = p->a0 + (p->a1 - p->a0) * frac;
+    }
+    double M_t = p->m0 + (p->m1 - p->m0) * frac;
+
+    double lag_c = lagrange;
+    if (lag_c < 1.0e-15) lag_c = 1.0e-15;
+    if (lag_c > 1.0 - 1.0e-15) lag_c = 1.0 - 1.0e-15;
+    double u = pow(lag_c, 1.0 / (3.0 - p->gamma));
+    if (u < 1.0e-12) u = 1.0e-12;
+    if (u > 1.0 - 1.0e-12) u = 1.0 - 1.0e-12;
+
+    double om_u = 1.0 - u;
+    double om_u2 = om_u * om_u;
+    double om_u4 = om_u2 * om_u2;
+    double rho = ((3.0 - p->gamma) * M_t / (4.0 * M_PI * a_t * a_t * a_t))
+               * pow(u, -p->gamma) * om_u4;
+    *n_tot = rho * p->inv_m_avg_e6;
+
+    double sig2_tilde = 0.0;
+    if (u < 0.5) {
+        static const double coeffs[5] = {1.0, -4.0, 6.0, -4.0, 1.0};
+        double ln_u = log(u);
+        double integral = 0.0;
+        for (int k = 0; k < 5; k++) {
+            double q = (double)(k + 2) - 2.0 * p->gamma;
+            double term = (fabs(q) < 1.0e-10) ? (-ln_u) : (-expm1(q * ln_u) / q);
+            integral += coeffs[k] * term;
+        }
+        sig2_tilde = pow(u, p->gamma) * (integral / om_u4);
+    } else {
+        /* 8-point Gauss-Legendre on [0, 1] for int_0^1 (1 - v*t)^(1 - 2*gamma) * t^4 dt */
+        static const double gl_t[8] = {
+            0.019855071751231884, 0.10166676129318663,
+            0.23723379504183550,  0.40828267875217509,
+            0.59171732124782491,  0.76276620495816450,
+            0.89833323870681337,  0.98014492824876812
+        };
+        static const double gl_w[8] = {
+            0.050614268145188130, 0.11119051722668723,
+            0.15685332293894364,  0.18134189168918099,
+            0.18134189168918099,  0.15685332293894364,
+            0.11119051722668723,  0.050614268145188130
+        };
+        double acc = 0.0;
+        double exp_g = 1.0 - 2.0 * p->gamma;
+        for (int k = 0; k < 8; k++) {
+            double tk = gl_t[k];
+            double tk2 = tk * tk;
+            acc += gl_w[k] * pow(1.0 - om_u * tk, exp_g) * (tk2 * tk2);
+        }
+        sig2_tilde = pow(u, p->gamma) * om_u * acc;
+    }
+    if (sig2_tilde < 0.0) sig2_tilde = 0.0;
+    *sigma_v = sqrt(HJ_G * M_t / (a_t * HJ_AU_PER_PC) * sig2_tilde);
+}
+
 static inline void hj_cluster_env(
     const HJCluster* c,
     double lagrange,
@@ -142,6 +228,8 @@ static inline void hj_cluster_env(
 ) {
     if (c->kind == HJ_CLUSTER_PLUMMER) {
         hj_plummer_env(&c->plummer, lagrange, t, n_tot, sigma_v);
+    } else if (c->kind == HJ_CLUSTER_DEHNEN) {
+        hj_dehnen_env(&c->dehnen, lagrange, t, n_tot, sigma_v);
     } else {
         hj_tabulated_env(&c->tab, lagrange, t, n_tot, sigma_v);
     }
@@ -232,7 +320,9 @@ static inline void hj_host_star_state(
     }
 }
 
-/* Exact discrete-time Ornstein-Uhlenbeck radial diffusion + mass segregation in logit(L) */
+/* Exact discrete-time Ornstein-Uhlenbeck radial diffusion + mass segregation in logit(L).
+ * If allow_escape is non-zero and the diffused Lagrangian coordinate crosses lag_escape,
+ * sets *escaped_out = 1 and returns lag_escape. */
 static inline double hj_diffuse_lagrange(
     double lag,
     double dt_myr,
@@ -241,8 +331,12 @@ static inline double hj_diffuse_lagrange(
     double t_rh,
     double beta_seg,
     double lag_max,
-    double normal_draw
+    double normal_draw,
+    int allow_escape,
+    double lag_escape,
+    int* escaped_out
 ) {
+    if (escaped_out) *escaped_out = 0;
     if (dt_myr <= 0.0 || t_rh <= 0.0) {
         return lag;
     }
@@ -259,6 +353,10 @@ static inline double hj_diffuse_lagrange(
                  + HJ_LOGIT_STD * sqrt(fmax(0.0, 1.0 - phi * phi)) * normal_draw;
     double lag_new = 1.0 / (1.0 + exp(-z_new));
     if (lag_new < 1.0e-5) lag_new = 1.0e-5;
+    if (allow_escape && lag_new >= lag_escape) {
+        if (escaped_out) *escaped_out = 1;
+        return lag_escape;
+    }
     if (lag_new > lag_max) lag_new = lag_max;
     return lag_new;
 }

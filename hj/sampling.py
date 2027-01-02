@@ -12,7 +12,7 @@ from hj.config import (
     PlanetConfig,
     PopulationConfig,
 )
-from hj.types import State
+from hj.types import DAYS_PER_YEAR, State
 
 __all__ = [
     "sample_e_init",
@@ -181,6 +181,9 @@ def sample_initial_conditions(
     state.r_p[:] = sample_planet_radius(state.m2, config.planet, arch)
     state.e[:] = state.e_init
     state.a[:] = state.a_init
+    if config.tides.coupled_stellar_spin:
+        omega0 = 2.0 * math.pi * DAYS_PER_YEAR / config.tides.initial_spin_period_days
+        state.omega_star[:] = omega0
     if arch.companion_fraction > 0.0:
         has_comp = rng.random(n) < arch.companion_fraction
         state.comp_active[:] = has_comp.astype(np.int8)
