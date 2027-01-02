@@ -1,0 +1,609 @@
+#include <math.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#include "clusters.h"
+#include "encounters.h"
+#include "rng.h"
+#include "tides.h"
+
+#define HJ_SQRT_2 1.41421356237309504880
+#define HJ_ADJUSTED_GAMMA 3.21
+#define HJ_REFERENCE_B_MAX 75.0
+
+#define HJ_STOP_UNSET (-1)
+#define HJ_STOP_NM 0
+#define HJ_STOP_ION 1
+#define HJ_STOP_TD 2
+#define HJ_STOP_HJ 3
+#define HJ_STOP_WJ 4
+
+static inline int hj_classify_stop(
+    double e,
+    double a,
+    double t,
+    double R_td,
+    double R_hj,
+    double R_wj,
+    double time_total,
+    double e_floor,
+    int stellar_tides
+) {
+    if (e >= 1.0) {
+        return HJ_STOP_ION;
+    }
+    if (a * (1.0 - e) < R_td) {
+        return HJ_STOP_TD;
+    }
+    int cir = (e <= e_floor) && !stellar_tides;
+    int timeout = (t >= time_total);
+    if (a < R_hj && (cir || timeout)) {
+        return HJ_STOP_HJ;
+    }
+    if (R_hj < a && a < R_wj && (cir || timeout)) {
+        return HJ_STOP_WJ;
+    }
+    if (cir || timeout) {
+        return HJ_STOP_NM;
+    }
+    return HJ_STOP_UNSET;
+}
+
+typedef struct {
+    double b_max;
+    double tidal_threshold;
+    double slow_threshold;
+    double xi;
+    double epsilon;
+    int phase_at_pericentre;
+    int early_exit;
+    int hybrid_switch;
+    int encounter_gr;
+    int encounter_tides;
+    double time_total;
+    int max_steps;
+} HJSimConfig;
+
+typedef struct {
+    double* e_arr;
+    double* a_arr;
+    double* r_p_arr;
+    const double* m1_arr;
+    const double* m2_arr;
+    const double* lagrange_arr;
+    double* t_arr;
+    int8_t* stop_code_arr;
+    double* stop_time_arr;
+    uint64_t* rng_state_arr;
+    uint64_t* phase_rng_state_arr;
+    const double* R_td_arr;
+    const double* R_hj_arr;
+    const double* R_wj_arr;
+    const int64_t* order_idx;
+    int n;
+    int* next_pos;
+    pthread_mutex_t* lock;
+    HJCluster cluster;
+    HJIMFParams imf;
+    HJTidalParams tidal;
+    HJTidalTable table;
+    HJSimConfig cfg;
+} HJFullWorkerArgs;
+
+static void* hj_full_worker_fn(void* arg) {
+    HJFullWorkerArgs* w = (HJFullWorkerArgs*)arg;
+    struct reb_simulation* sim = NULL;
+    HJHeartbeatCtx hb = {
+        0.0,
+        w->cfg.early_exit,
+        0,
+        w->cfg.encounter_gr,
+        w->cfg.encounter_tides,
+        w->tidal.k_p,
+        w->tidal.tau_p * 1.0e6,
+        w->tidal.r_p0,
+    };
+
+    if (w->cfg.hybrid_switch) {
+        sim = reb_simulation_create();
+        sim->G = HJ_G;
+        sim->integrator = REB_INTEGRATOR_IAS15;
+        sim->ri_ias15.epsilon = w->cfg.epsilon;
+        sim->ri_ias15.min_dt = 0.0;
+        sim->ri_ias15.adaptive_mode = 2;
+        sim->extras = &hb;
+        if (w->cfg.early_exit) {
+            sim->heartbeat = hj_td_heartbeat;
+        }
+    }
+
+    double b_scale_sq = (w->cfg.b_max / HJ_REFERENCE_B_MAX)
+                      * (w->cfg.b_max / HJ_REFERENCE_B_MAX);
+    double inv_cbrt_xi = 1.0 / cbrt(w->cfg.xi);
+
+    while (1) {
+        int pos;
+        pthread_mutex_lock(w->lock);
+        pos = *(w->next_pos);
+        *(w->next_pos) = pos + 1;
+        pthread_mutex_unlock(w->lock);
+        if (pos >= w->n) {
+            break;
+        }
+
+        int64_t i = w->order_idx[pos];
+        if (w->stop_code_arr[i] != HJ_STOP_UNSET) {
+            continue;
+        }
+
+        double t = w->t_arr[i];
+        double e = w->e_arr[i];
+        double a = w->a_arr[i];
+        double r_p = w->r_p_arr[i];
+        double m1 = w->m1_arr[i];
+        double m2 = w->m2_arr[i];
+        double lag = w->lagrange_arr[i];
+        double R_td = w->tidal.tidal_inflation
+            ? hj_r_td_from_rp(r_p, m1, m2, w->tidal.eta)
+            : w->R_td_arr[i];
+        double R_hj = w->R_hj_arr[i];
+        double R_wj = w->R_wj_arr[i];
+        uint64_t rng_s = w->rng_state_arr[i];
+        uint64_t phase_s = w->phase_rng_state_arr[i];
+        int code = HJ_STOP_UNSET;
+
+        for (int step = 0; step < w->cfg.max_steps; step++) {
+            double n_tot, sigma_v;
+            hj_cluster_env(&w->cluster, lag, t, &n_tot, &sigma_v);
+            double rate = HJ_ADJUSTED_GAMMA * n_tot * b_scale_sq * (sigma_v * HJ_SQRT_2);
+            double wt = -log(hj_rand_u01(&rng_s)) / rate;
+            double new_t = t + wt;
+            if (new_t > w->cfg.time_total) {
+                new_t = w->cfg.time_total;
+            }
+
+            int tidal_td = 0;
+            double dt_used = hj_apply_tidal(
+                &e, &a, &r_p, m1, m2, new_t - t, &w->tidal, &w->table, &tidal_td
+            );
+            t = tidal_td ? (t + dt_used) : new_t;
+            if (w->tidal.tidal_inflation) {
+                R_td = hj_r_td_from_rp(r_p, m1, m2, w->tidal.eta);
+            }
+
+            if (tidal_td) {
+                code = HJ_STOP_TD;
+                break;
+            }
+            code = hj_classify_stop(
+                e, a, t, R_td, R_hj, R_wj, w->cfg.time_total,
+                w->tidal.e_floor, w->tidal.stellar_tides
+            );
+            if (code != HJ_STOP_UNSET) {
+                break;
+            }
+
+            double sigma_rel = sigma_v * HJ_SQRT_2;
+            double nx, ny, nz, unused;
+            hj_rand_normal_pair(&rng_s, &nx, &ny);
+            hj_rand_normal_pair(&rng_s, &nz, &unused);
+            double v_inf = sqrt(nx * nx + ny * ny + nz * nz) * sigma_rel;
+            double b = w->cfg.b_max * sqrt(hj_rand_u01(&rng_s));
+            double lan = hj_rand_u01(&rng_s) * HJ_TWO_PI;
+            double aop = hj_rand_u01(&rng_s) * HJ_TWO_PI;
+            double inc = acos(1.0 - 2.0 * hj_rand_u01(&rng_s));
+            double m3 = hj_sample_m3(hj_rand_u01(&rng_s), &w->imf);
+
+            HJEncounterKinematics k = hj_encounter_kinematics(
+                v_inf, b, a, m1, m2, m3, inv_cbrt_xi,
+                w->cfg.tidal_threshold, w->cfg.slow_threshold
+            );
+
+            if (k.valid || !w->cfg.hybrid_switch) {
+                e += hj_analytic_encounter_de(
+                    e, a, m1, m2, m3, k.m_tot, k.e_pert, k.r_p, lan, inc, aop
+                );
+            } else {
+                double mean_anom = (2.0 * hj_rand_u01(&phase_s) - 1.0) * M_PI;
+                double de, da;
+                hb.r_p = r_p;
+                hj_run_rebound_encounter(
+                    sim,
+                    &hb,
+                    k.a_pert,
+                    k.e_pert,
+                    k.theta_crit,
+                    k.half_t,
+                    lan,
+                    inc,
+                    aop,
+                    e,
+                    a,
+                    m1,
+                    m2,
+                    m3,
+                    mean_anom,
+                    R_td,
+                    w->cfg.epsilon,
+                    w->cfg.phase_at_pericentre,
+                    w->cfg.early_exit,
+                    &de,
+                    &da
+                );
+                e += de;
+                a += da;
+            }
+
+            code = hj_classify_stop(
+                e, a, t, R_td, R_hj, R_wj, w->cfg.time_total,
+                w->tidal.e_floor, w->tidal.stellar_tides
+            );
+            if (code != HJ_STOP_UNSET) {
+                break;
+            }
+        }
+
+        w->t_arr[i] = t;
+        w->e_arr[i] = e;
+        w->a_arr[i] = a;
+        w->r_p_arr[i] = r_p;
+        w->stop_code_arr[i] = (int8_t)code;
+        w->stop_time_arr[i] = t;
+        w->rng_state_arr[i] = rng_s;
+        w->phase_rng_state_arr[i] = phase_s;
+    }
+
+    if (sim) {
+        reb_simulation_free(sim);
+    }
+    return NULL;
+}
+
+static inline HJTidalParams hj_unpack_tidal_vec(const double* v) {
+    HJTidalParams tp = {
+        .k_p = v[0],
+        .tau_p = v[1],
+        .r_p0 = v[2],
+        .e_floor = v[3],
+        .eta = v[4],
+        .chaotic_tides = (int)v[5],
+        .fmode_omega_tilde = v[6],
+        .fmode_overlap_q = v[7],
+        .chaotic_threshold = v[8],
+        .tidal_inflation = (int)v[9],
+        .inflation_efficiency = v[10],
+        .cooling_time_myr = v[11],
+        .binding_kappa = v[12],
+        .max_radius_factor = v[13],
+        .stellar_tides = (int)v[14],
+        .stellar_q_prime = v[15],
+        .stellar_radius_exp = v[16],
+    };
+    return tp;
+}
+
+void hj_run_full_simulation(
+    double* e_arr,
+    double* a_arr,
+    double* r_p_arr,
+    const double* m1_arr,
+    const double* m2_arr,
+    const double* lagrange_arr,
+    double* t_arr,
+    int8_t* stop_code_arr,
+    double* stop_time_arr,
+    uint64_t* rng_state_arr,
+    uint64_t* phase_rng_state_arr,
+    const double* R_td_arr,
+    const double* R_hj_arr,
+    const double* R_wj_arr,
+    const int64_t* order_idx,
+    int n,
+    int cluster_kind,
+    const double* plummer_vec,
+    int tab_n_lag,
+    int tab_n_t,
+    double tab_lag_min,
+    double tab_inv_dlag,
+    double tab_t_min,
+    double tab_inv_dt,
+    const double* tab_n_tot_grid,
+    const double* tab_sigma_v_grid,
+    const double* imf_vec,
+    const double* tidal_vec,
+    double u_min,
+    double u_max,
+    double du,
+    double z_max,
+    const double* F_vals,
+    const double* Fp_vals,
+    const double* u_inv_guess,
+    int n_pts,
+    double b_max,
+    double tidal_thresh,
+    double slow_thresh,
+    double xi,
+    double epsilon,
+    int phase_at_pericentre,
+    int early_exit,
+    int hybrid_switch,
+    int encounter_gr,
+    int encounter_tides,
+    double time_total,
+    int max_steps,
+    int n_threads
+) {
+    if (n <= 0) return;
+    if (n_threads < 1) n_threads = 1;
+    if (n_threads > n) n_threads = n;
+
+    int next_pos = 0;
+    pthread_mutex_t lock;
+    pthread_mutex_init(&lock, NULL);
+
+    HJFullWorkerArgs args = {
+        .e_arr = e_arr,
+        .a_arr = a_arr,
+        .r_p_arr = r_p_arr,
+        .m1_arr = m1_arr,
+        .m2_arr = m2_arr,
+        .lagrange_arr = lagrange_arr,
+        .t_arr = t_arr,
+        .stop_code_arr = stop_code_arr,
+        .stop_time_arr = stop_time_arr,
+        .rng_state_arr = rng_state_arr,
+        .phase_rng_state_arr = phase_rng_state_arr,
+        .R_td_arr = R_td_arr,
+        .R_hj_arr = R_hj_arr,
+        .R_wj_arr = R_wj_arr,
+        .order_idx = order_idx,
+        .n = n,
+        .next_pos = &next_pos,
+        .lock = &lock,
+        .cluster = {
+            .kind = (HJClusterKind)cluster_kind,
+            .plummer = {
+                plummer_vec ? plummer_vec[0] : 0.0,
+                plummer_vec ? plummer_vec[1] : 0.0,
+                plummer_vec ? plummer_vec[2] : 0.0,
+                plummer_vec ? plummer_vec[3] : 0.0,
+                plummer_vec ? plummer_vec[4] : 0.0,
+                plummer_vec ? plummer_vec[5] : 0.0,
+                plummer_vec ? plummer_vec[6] : 0.0,
+            },
+            .tab = {
+                tab_n_lag, tab_n_t, tab_lag_min, tab_inv_dlag,
+                tab_t_min, tab_inv_dt, tab_n_tot_grid, tab_sigma_v_grid,
+            },
+        },
+        .imf = {
+            imf_vec[0], imf_vec[1], imf_vec[2], imf_vec[3], imf_vec[4],
+            imf_vec[5], imf_vec[6], imf_vec[7], imf_vec[8], imf_vec[9],
+        },
+        .tidal = hj_unpack_tidal_vec(tidal_vec),
+        .table = {
+            u_min, u_max, du, 1.0 / du, z_max, F_vals, Fp_vals, u_inv_guess, n_pts,
+        },
+        .cfg = {
+            b_max, tidal_thresh, slow_thresh, xi, epsilon,
+            phase_at_pericentre, early_exit, hybrid_switch,
+            encounter_gr, encounter_tides, time_total, max_steps,
+        },
+    };
+
+    if (n_threads == 1) {
+        hj_full_worker_fn(&args);
+    } else {
+        pthread_t* threads = (pthread_t*)malloc(sizeof(pthread_t) * (size_t)n_threads);
+        if (!threads) {
+            hj_full_worker_fn(&args);
+        } else {
+            for (int t = 0; t < n_threads; t++) {
+                pthread_create(&threads[t], NULL, hj_full_worker_fn, &args);
+            }
+            for (int t = 0; t < n_threads; t++) {
+                pthread_join(threads[t], NULL);
+            }
+            free(threads);
+        }
+    }
+
+    pthread_mutex_destroy(&lock);
+}
+
+/* -------------------------------------------------------------------------
+ * Direct single-call entry points exposing production C physics to Python
+ * (used by hj.validation and unit tests so they exercise the actual C code)
+ * ------------------------------------------------------------------------- */
+
+double hj_solve_kepler_c(double mean_anom, double e) {
+    return hj_solve_kepler(mean_anom, e);
+}
+
+double hj_sample_m3_c(double u, const double* imf_vec) {
+    HJIMFParams imf = {
+        imf_vec[0], imf_vec[1], imf_vec[2], imf_vec[3], imf_vec[4],
+        imf_vec[5], imf_vec[6], imf_vec[7], imf_vec[8], imf_vec[9],
+    };
+    return hj_sample_m3(u, &imf);
+}
+
+void hj_apply_tidal_c(
+    double e,
+    double a,
+    double m1,
+    double m2,
+    double dt_total,
+    double k_p,
+    double tau_p,
+    double r_p,
+    double e_floor,
+    double u_min,
+    double u_max,
+    double du,
+    double z_max,
+    const double* F_vals,
+    const double* Fp_vals,
+    const double* u_inv_guess,
+    int n_pts,
+    double* out_e,
+    double* out_a
+) {
+    HJTidalParams tp = {0};
+    tp.k_p = k_p;
+    tp.tau_p = tau_p;
+    tp.r_p0 = r_p;
+    tp.e_floor = e_floor;
+    tp.eta = 2.7;
+    HJTidalTable tbl = {
+        u_min, u_max, du, 1.0 / du, z_max, F_vals, Fp_vals, u_inv_guess, n_pts,
+    };
+    hj_apply_tidal_exact_eq(&e, &a, m1, m2, dt_total, &tp, &tbl);
+    *out_e = e;
+    *out_a = a;
+}
+
+void hj_apply_tidal_extended_c(
+    double e,
+    double a,
+    double r_p,
+    double m1,
+    double m2,
+    double dt_total,
+    const double* tidal_vec,
+    double u_min,
+    double u_max,
+    double du,
+    double z_max,
+    const double* F_vals,
+    const double* Fp_vals,
+    const double* u_inv_guess,
+    int n_pts,
+    double* out_e,
+    double* out_a,
+    double* out_rp,
+    double* out_dt_used,
+    int* out_hit_td
+) {
+    HJTidalParams tp = hj_unpack_tidal_vec(tidal_vec);
+    HJTidalTable tbl = {
+        u_min, u_max, du, 1.0 / du, z_max, F_vals, Fp_vals, u_inv_guess, n_pts,
+    };
+    int hit_td = 0;
+    double dt_used = hj_apply_tidal(
+        &e, &a, &r_p, m1, m2, dt_total, &tp, &tbl, &hit_td
+    );
+    *out_e = e;
+    *out_a = a;
+    *out_rp = r_p;
+    *out_dt_used = dt_used;
+    *out_hit_td = hit_td;
+}
+
+static void hj_copy_state(const struct reb_simulation* sim, double* out18) {
+    for (int i = 0; i < 3; i++) {
+        out18[3 * i + 0] = sim->particles[i].x;
+        out18[3 * i + 1] = sim->particles[i].y;
+        out18[3 * i + 2] = sim->particles[i].z;
+        out18[9 + 3 * i + 0] = sim->particles[i].vx;
+        out18[9 + 3 * i + 1] = sim->particles[i].vy;
+        out18[9 + 3 * i + 2] = sim->particles[i].vz;
+    }
+}
+
+void hj_eval_encounter_c(
+    double v_inf,
+    double b,
+    double lan,
+    double inc,
+    double aop,
+    double e,
+    double a,
+    double m1,
+    double m2,
+    double m3,
+    double mean_anom,
+    double xi,
+    double default_xi,
+    double epsilon,
+    double tidal_threshold,
+    double slow_threshold,
+    int phase_at_pericentre,
+    int do_integrate,
+    int encounter_gr,
+    int encounter_tides,
+    double k_p,
+    double tau_p,
+    double r_p,
+    double* out_init18,
+    double* out_final18,
+    double* out_scalars
+) {
+    /* out_scalars[10]:
+     * [0]=duration, [1]=base_duration, [2]=r_p, [3]=analytic_valid,
+     * [4]=analytic_de, [5]=init_M, [6]=init_n, [7]=final_e, [8]=final_a,
+     * [9]=perturber_bound
+     */
+    HJEncounterKinematics k = hj_encounter_kinematics(
+        v_inf, b, a, m1, m2, m3, 1.0 / cbrt(xi), tidal_threshold, slow_threshold
+    );
+    HJEncounterKinematics k_def = hj_encounter_kinematics(
+        v_inf, b, a, m1, m2, m3, 1.0 / cbrt(default_xi), tidal_threshold, slow_threshold
+    );
+    double analytic_de = hj_analytic_encounter_de(
+        e, a, m1, m2, m3, k_def.m_tot, k_def.e_pert, k_def.r_p, lan, inc, aop
+    );
+
+    out_scalars[0] = 2.0 * k.half_t;
+    out_scalars[1] = 2.0 * k_def.half_t;
+    out_scalars[2] = k.r_p;
+    out_scalars[3] = (double)k_def.valid;
+    out_scalars[4] = analytic_de;
+    out_scalars[5] = 0.0;
+    out_scalars[6] = 0.0;
+    out_scalars[7] = e;
+    out_scalars[8] = a;
+    out_scalars[9] = 0.0;
+
+    if (!out_init18 && !do_integrate) {
+        return;
+    }
+
+    struct reb_simulation* sim = reb_simulation_create();
+    sim->G = HJ_G;
+    sim->integrator = REB_INTEGRATOR_IAS15;
+    HJHeartbeatCtx hb = {
+        0.0, 0, 0, encounter_gr, encounter_tides, k_p, tau_p * 1.0e6, r_p
+    };
+    sim->extras = &hb;
+    hj_setup_rebound_encounter(
+        sim, &hb, k.a_pert, k.e_pert, k.theta_crit, k.half_t,
+        lan, inc, aop, e, a, m1, m2, m3, mean_anom,
+        0.0, epsilon, phase_at_pericentre, 0
+    );
+    struct reb_orbit orb0 = reb_orbit_from_particle(
+        HJ_G, sim->particles[1], sim->particles[0]
+    );
+    out_scalars[5] = orb0.M;
+    out_scalars[6] = orb0.n;
+    if (out_init18) {
+        hj_copy_state(sim, out_init18);
+    }
+    if (do_integrate) {
+        reb_simulation_integrate(sim, 2.0 * k.half_t);
+        if (out_final18) {
+            hj_copy_state(sim, out_final18);
+        }
+        struct reb_orbit orb1 = reb_orbit_from_particle(
+            HJ_G, sim->particles[1], sim->particles[0]
+        );
+        struct reb_orbit other = reb_orbit_from_particle(
+            HJ_G, sim->particles[1], sim->particles[2]
+        );
+        out_scalars[7] = orb1.e;
+        out_scalars[8] = orb1.a;
+        out_scalars[9] = (other.a > 0.0 && other.e < 1.0) ? 1.0 : 0.0;
+    }
+    reb_simulation_free(sim);
+}
