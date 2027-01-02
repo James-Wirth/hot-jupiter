@@ -55,6 +55,7 @@ class State:
     m1: np.ndarray
     m1_final: np.ndarray
     m2: np.ndarray
+    m2_final: np.ndarray
     lagrange: np.ndarray
     lagrange_final: np.ndarray
     t: np.ndarray
@@ -83,6 +84,7 @@ class State:
             m1=np.empty(n, np.float64),
             m1_final=np.empty(n, np.float64),
             m2=np.empty(n, np.float64),
+            m2_final=np.empty(n, np.float64),
             lagrange=np.empty(n, np.float64),
             lagrange_final=np.empty(n, np.float64),
             t=np.zeros(n, np.float64),

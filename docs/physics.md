@@ -135,7 +135,20 @@ When any extended tidal mechanism is enabled, the engine switches from the $O(1)
 | `companion_a_ratio_max` | `6.0` | Maximum outer-to-inner semi-major axis ratio $a_2 / a_1$ |
 | `scattering_orbits` | `200` | Integration duration (inner orbits) for triggered 3-body planet–planet scattering |
 | `enable_zlk` | `true` | Quadrupole von Zeipel–Lidov–Kozai secular excitation with 1PN GR quenching |
+| `gas_disk_damping` | `false` | Early protoplanetary gas-disk eccentricity damping & Type II migration ($t < t_{\text{disk}}$) |
+| `disk_lifetime_myr` | `5.0` | Protoplanetary gas-disk dispersal time $t_{\text{disk}}$ (Myr) |
+| `disk_tau_e_myr` | `0.1` | Gas-disk eccentricity damping timescale $\tau_e$ (Myr) |
+| `disk_tau_a_myr` | `3.0` | Type II inward migration timescale $\tau_a$ (Myr; `0.0` disables migration) |
+| `disk_inner_edge_au` | `0.05` | Inner magnetospheric cavity stopping radius for Type II migration (au) |
+| `planetary_mass_loss` | `false` | Energy-limited XUV photoevaporation & partial Roche-lobe overflow (`m2_final`) |
+| `xuv_efficiency` | `0.1` | XUV photoevaporation efficiency $\varepsilon_{\text{XUV}}$ (Owen & Wu 2013) |
+| `xuv_sat_time_myr` | `100.0` | Stellar XUV saturation epoch $t_{\text{sat}}$ (Myr; Ribas et al. 2005) |
+| `rlof_factor` | `2.0` | Partial RLOF grazing onset ($R_{\text{td}} \le q < \text{rlof\_factor}\cdot R_{\text{td}}$) |
+| `rlof_timescale_myr` | `10.0` | Envelope-stripping timescale at $q = R_{\text{td}}$ (Myr) |
+| `core_mass_msun` | `3e-5` | Rocky/icy core mass floor ($\approx 10\,M_\oplus$) halting envelope stripping |
 
 ### Physical Details
 - **Mass spectrum & photoevaporation (`sample_planet_mass`, `mass_radius_relation`, `photoevaporation`):** Draws giant-planet masses from a power-law distribution with mass-dependent baseline radii, and truncates the initial semi-major axis distribution near the cluster core to reflect early external FUV disk dispersal.
+- **Early gas-disk damping & migration (`gas_disk_damping`):** During $t < t_{\text{disk}}$, applies exponential eccentricity damping ($\tau_e$) and Type II inward migration ($\tau_a$, halted at `disk_inner_edge_au`) between early cluster flybys, modeling the competition between early dynamical perturbations and disk re-circularisation in young massive clusters.
+- **Planetary mass loss (`planetary_mass_loss`):** Evolves planet mass (`m2_final`) and radius via exact analytical XUV photoevaporation fluence (saturated for $t \le t_{\text{sat}}$, decaying as $t^{-1.23}$ thereafter) plus partial Roche-lobe overflow for grazing orbits ($1 \le q / R_{\text{td}} < \text{rlof\_factor}$), smoothly stripping close-in or grazing Hot Jupiters toward Hot Neptunes and bare cores (`core_mass_msun`).
 - **Two-planet dynamics (`companion_fraction > 0`):** Initializes an outer giant companion, unlocking two dynamical amplifiers of high-eccentricity migration: 4-body flyby integrations (`star + 2 planets + perturber`) that can trigger Gladman (1993) Hill instability and immediate 3-body planet–planet scattering (`n_scatterings`, `companion_survived`), and flyby-tilted quadrupole von Zeipel–Lidov–Kozai (ZLK) secular eccentricity excitation with 1PN GR quenching (`enable_zlk`).

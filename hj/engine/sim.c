@@ -106,6 +106,17 @@ typedef struct {
 typedef struct {
     int scattering_orbits;
     int enable_zlk;
+    int gas_disk_damping;
+    double disk_lifetime_myr;
+    double disk_tau_e_myr;
+    double disk_tau_a_myr;
+    double disk_inner_edge_au;
+    int planetary_mass_loss;
+    double xuv_efficiency;
+    double xuv_sat_time_myr;
+    double rlof_factor;
+    double rlof_timescale_myr;
+    double core_mass_msun;
 } HJArchConfig;
 
 typedef struct {
@@ -116,6 +127,7 @@ typedef struct {
     const double* m1_arr;
     double* m1_final_arr;
     const double* m2_arr;
+    double* m2_final_arr;
     const double* lagrange_arr;
     double* lagrange_final_arr;
     double* t_arr;
@@ -250,6 +262,7 @@ static void* hj_full_worker_fn(void* arg) {
         double m1_zams = m1;
         int host_is_remnant = 0;
         double m2 = w->m2_arr[i];
+        double m2_init = m2;
         double lag = w->lagrange_arr[i];
         double R_td = local_tidal.tidal_inflation
             ? hj_r_td_from_rp(r_p, m1, m2, local_tidal.eta)
@@ -340,6 +353,18 @@ static void* hj_full_worker_fn(void* arg) {
                 }
             }
 
+            if (w->arch.gas_disk_damping && t < w->arch.disk_lifetime_myr && new_t > t) {
+                hj_apply_gas_disk(
+                    &e,
+                    &a,
+                    t,
+                    new_t,
+                    w->arch.disk_lifetime_myr,
+                    w->arch.disk_tau_e_myr,
+                    w->arch.disk_tau_a_myr,
+                    w->arch.disk_inner_edge_au
+                );
+            }
             if (comp_active && w->arch.enable_zlk && new_t > t) {
                 hj_apply_zlk_secular(
                     &e, a, m1, comp_a, comp_e, comp_m, comp_inc, new_t - t
@@ -378,7 +403,26 @@ static void* hj_full_worker_fn(void* arg) {
                 }
             }
             t = tidal_td ? (t + dt_used) : new_t;
-            if (w->tidal.tidal_inflation) {
+            if (w->arch.planetary_mass_loss && !tidal_td && t > t_prev) {
+                hj_apply_planetary_mass_loss(
+                    &m2,
+                    &r_p,
+                    local_tidal.r_p0,
+                    m2_init,
+                    m1,
+                    a,
+                    e,
+                    local_tidal.eta,
+                    t_prev,
+                    t,
+                    w->arch.xuv_efficiency,
+                    w->arch.xuv_sat_time_myr,
+                    w->arch.rlof_factor,
+                    w->arch.rlof_timescale_myr,
+                    w->arch.core_mass_msun
+                );
+                R_td = hj_r_td_from_rp(r_p, m1, m2, local_tidal.eta);
+            } else if (w->tidal.tidal_inflation) {
                 R_td = hj_r_td_from_rp(r_p, m1, m2, w->tidal.eta);
             }
 
@@ -440,9 +484,12 @@ static void* hj_full_worker_fn(void* arg) {
                 code = HJ_STOP_TD;
                 break;
             }
+            int keep_after_cir = has_stellar_tides
+                || w->arch.planetary_mass_loss
+                || (w->arch.gas_disk_damping && t < w->arch.disk_lifetime_myr);
             code = hj_classify_stop(
                 e, a, t, R_td, R_hj, R_wj, w->cfg.time_total,
-                w->tidal.e_floor, has_stellar_tides
+                w->tidal.e_floor, keep_after_cir
             );
             if (code != HJ_STOP_UNSET) {
                 break;
@@ -691,9 +738,12 @@ static void* hj_full_worker_fn(void* arg) {
                 n_scatterings++;
             }
 
+            int keep_after_cir_post = has_stellar_tides
+                || w->arch.planetary_mass_loss
+                || (w->arch.gas_disk_damping && t < w->arch.disk_lifetime_myr);
             code = hj_classify_stop(
                 e, a, t, R_td, R_hj, R_wj, w->cfg.time_total,
-                local_tidal.e_floor, has_stellar_tides
+                local_tidal.e_floor, keep_after_cir_post
             );
             if (code != HJ_STOP_UNSET) {
                 break;
@@ -705,6 +755,7 @@ static void* hj_full_worker_fn(void* arg) {
         w->a_arr[i] = a;
         w->r_p_arr[i] = r_p;
         w->m1_final_arr[i] = m1;
+        w->m2_final_arr[i] = m2;
         w->lagrange_final_arr[i] = lag;
         if (w->enc.track_obliquity || local_tidal.coupled_stellar_spin) {
             double sz_c = sz < -1.0 ? -1.0 : (sz > 1.0 ? 1.0 : sz);
@@ -801,6 +852,25 @@ static inline HJEvolutionConfig hj_unpack_evo_vec(const double* v) {
     return ev;
 }
 
+static inline HJArchConfig hj_unpack_arch_vec(const double* v) {
+    HJArchConfig ar = {
+        .scattering_orbits = (int)v[0],
+        .enable_zlk = (int)v[1],
+        .gas_disk_damping = (int)v[2],
+        .disk_lifetime_myr = v[3],
+        .disk_tau_e_myr = v[4],
+        .disk_tau_a_myr = v[5],
+        .disk_inner_edge_au = v[6],
+        .planetary_mass_loss = (int)v[7],
+        .xuv_efficiency = v[8],
+        .xuv_sat_time_myr = v[9],
+        .rlof_factor = v[10],
+        .rlof_timescale_myr = v[11],
+        .core_mass_msun = v[12],
+    };
+    return ar;
+}
+
 void hj_run_full_simulation(
     double* e_arr,
     double* a_arr,
@@ -809,6 +879,7 @@ void hj_run_full_simulation(
     const double* m1_arr,
     double* m1_final_arr,
     const double* m2_arr,
+    double* m2_final_arr,
     const double* lagrange_arr,
     double* lagrange_final_arr,
     double* t_arr,
@@ -846,6 +917,7 @@ void hj_run_full_simulation(
     const double* tidal_vec,
     const double* enc_vec,
     const double* evo_vec,
+    const double* arch_vec,
     double u_min,
     double u_max,
     double du,
@@ -864,8 +936,6 @@ void hj_run_full_simulation(
     int hybrid_switch,
     int encounter_gr,
     int encounter_tides,
-    int scattering_orbits,
-    int enable_zlk,
     double time_total,
     int max_steps,
     int n_threads
@@ -889,6 +959,7 @@ void hj_run_full_simulation(
         .m1_arr = m1_arr,
         .m1_final_arr = m1_final_arr,
         .m2_arr = m2_arr,
+        .m2_final_arr = m2_final_arr,
         .lagrange_arr = lagrange_arr,
         .lagrange_final_arr = lagrange_final_arr,
         .t_arr = t_arr,
@@ -950,7 +1021,7 @@ void hj_run_full_simulation(
         },
         .enc = hj_unpack_enc_vec(enc_vec),
         .evo = hj_unpack_evo_vec(evo_vec),
-        .arch = {scattering_orbits, enable_zlk},
+        .arch = hj_unpack_arch_vec(arch_vec),
         .cfg = {
             b_max, tidal_thresh, slow_thresh, xi, epsilon,
             phase_at_pericentre, early_exit, hybrid_switch,
@@ -1034,6 +1105,50 @@ double hj_apply_cluster_tide_c(
         &e, a, m1, n_tot, m_avg, cos_inc_cl, gamma_tide, dt_myr
     );
     return e;
+}
+
+void hj_apply_gas_disk_c(
+    double e,
+    double a,
+    double t0,
+    double t1,
+    double t_disk,
+    double tau_e_myr,
+    double tau_a_myr,
+    double a_inner_au,
+    double* out_e,
+    double* out_a
+) {
+    hj_apply_gas_disk(&e, &a, t0, t1, t_disk, tau_e_myr, tau_a_myr, a_inner_au);
+    *out_e = e;
+    *out_a = a;
+}
+
+void hj_apply_planetary_mass_loss_c(
+    double m2,
+    double r_p,
+    double r_p0,
+    double m2_init,
+    double m1,
+    double a,
+    double e,
+    double eta,
+    double t0,
+    double t1,
+    double xuv_eff,
+    double t_sat_myr,
+    double rlof_factor,
+    double tau_rlof_myr,
+    double m_core,
+    double* out_m2,
+    double* out_rp
+) {
+    hj_apply_planetary_mass_loss(
+        &m2, &r_p, r_p0, m2_init, m1, a, e, eta, t0, t1,
+        xuv_eff, t_sat_myr, rlof_factor, tau_rlof_myr, m_core
+    );
+    *out_m2 = m2;
+    *out_rp = r_p;
 }
 
 double hj_apply_zlk_c(

@@ -149,6 +149,7 @@ def _execute_prepared(
             "m1": state.m1,
             "m1_final": state.m1_final,
             "m2": state.m2,
+            "m2_final": state.m2_final,
             "lagrange": state.lagrange,
             "lagrange_final": state.lagrange_final,
             "e": state.e,

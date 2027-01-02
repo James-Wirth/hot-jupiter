@@ -449,6 +449,21 @@ class ArchitectureConfig(_Section):
     scattering_orbits: int = 200
     enable_zlk: bool = True
 
+    # Early protoplanetary gas-disk eccentricity damping & Type II migration (t < t_disk)
+    gas_disk_damping: bool = False
+    disk_lifetime_myr: float = 5.0
+    disk_tau_e_myr: float = 0.1
+    disk_tau_a_myr: float = 3.0  # 0.0 disables Type II migration
+    disk_inner_edge_au: float = 0.05
+
+    # Planetary mass loss: energy-limited XUV photoevaporation & partial Roche-lobe overflow
+    planetary_mass_loss: bool = False
+    xuv_efficiency: float = 0.1
+    xuv_sat_time_myr: float = 100.0
+    rlof_factor: float = 2.0  # grazing RLOF onset q < rlof_factor * R_td
+    rlof_timescale_myr: float = 10.0
+    core_mass_msun: float = 3.0e-5  # ~10 M_earth core floor
+
     def __post_init__(self) -> None:
         _check_fields(
             self,
@@ -460,14 +475,27 @@ class ArchitectureConfig(_Section):
                 "evap_a_trunc_ref_au",
                 "companion_a_ratio_min",
                 "companion_a_ratio_max",
+                "disk_lifetime_myr",
+                "disk_tau_e_myr",
+                "disk_inner_edge_au",
+                "xuv_sat_time_myr",
+                "rlof_timescale_myr",
+                "core_mass_msun",
             ),
-            nonnegative=("evap_trunc_power", "companion_fraction"),
+            nonnegative=(
+                "evap_trunc_power",
+                "companion_fraction",
+                "disk_tau_a_myr",
+                "xuv_efficiency",
+            ),
             finite=("mass_slope", "radius_mass_exp"),
             bools=(
                 "sample_planet_mass",
                 "mass_radius_relation",
                 "photoevaporation",
                 "enable_zlk",
+                "gas_disk_damping",
+                "planetary_mass_loss",
             ),
         )
         _check_int(
@@ -485,6 +513,10 @@ class ArchitectureConfig(_Section):
             raise ValueError(
                 "Require architecture.companion_a_ratio_min <= architecture.companion_a_ratio_max"
             )
+        if self.xuv_efficiency > 1.0:
+            raise ValueError("Require architecture.xuv_efficiency <= 1")
+        if not _is_finite_real(self.rlof_factor) or self.rlof_factor < 1.0:
+            raise ValueError("Require architecture.rlof_factor >= 1")
 
     @property
     def has_extended_architecture(self) -> bool:
@@ -493,6 +525,8 @@ class ArchitectureConfig(_Section):
             or self.mass_radius_relation
             or self.photoevaporation
             or self.companion_fraction > 0.0
+            or self.gas_disk_damping
+            or self.planetary_mass_loss
         )
 
 

@@ -957,4 +957,108 @@ static inline double hj_apply_tidal(
     );
 }
 
+/* Early protoplanetary gas-disk eccentricity damping & Type II migration (t < t_disk) */
+static inline void hj_apply_gas_disk(
+    double* e_io,
+    double* a_io,
+    double t0,
+    double t1,
+    double t_disk,
+    double tau_e_myr,
+    double tau_a_myr,
+    double a_inner_au
+) {
+    if (t0 >= t_disk || t1 <= t0 || *e_io >= 1.0 || *a_io <= 0.0) {
+        return;
+    }
+    double t_end = t1 < t_disk ? t1 : t_disk;
+    double dt_disk = t_end - t0;
+    if (dt_disk <= 0.0) {
+        return;
+    }
+    if (tau_e_myr > 0.0 && *e_io > 0.0) {
+        *e_io *= exp(-dt_disk / tau_e_myr);
+    }
+    if (tau_a_myr > 0.0 && *a_io > a_inner_au) {
+        double a_new = (*a_io) * exp(-dt_disk / tau_a_myr);
+        *a_io = a_new < a_inner_au ? a_inner_au : a_new;
+    }
+}
+
+/* Energy-limited XUV photoevaporation (Ribas et al. 2005; Owen & Wu 2013) +
+ * partial Roche-lobe overflow for grazing orbits (R_td <= q < rlof_factor * R_td).
+ * Exact closed-form update over [t0, t1] with rocky-core mass floor m_core. */
+#define HJ_XUV_COEFF 1.7120e-3 /* (1e-3 L_sun * au * Myr) / (4 G M_sun^2) */
+
+static inline void hj_apply_planetary_mass_loss(
+    double* m2_io,
+    double* r_p_io,
+    double r_p0,
+    double m2_init,
+    double m1,
+    double a,
+    double e,
+    double eta,
+    double t0,
+    double t1,
+    double xuv_eff,
+    double t_sat_myr,
+    double rlof_factor,
+    double tau_rlof_myr,
+    double m_core
+) {
+    double m2 = *m2_io;
+    if (t1 <= t0 || m2 <= m_core || a <= 0.0 || e >= 1.0 || m1 <= 0.0) {
+        return;
+    }
+    double r_p = *r_p_io;
+
+    /* 1) Energy-limited XUV photoevaporation with exact analytical fluence */
+    if (xuv_eff > 0.0 && t_sat_myr > 0.0) {
+        double dt_sat = (t0 < t_sat_myr)
+            ? ((t1 < t_sat_myr ? t1 : t_sat_myr) - t0)
+            : 0.0;
+        double t_a = t0 > t_sat_myr ? t0 : t_sat_myr;
+        double dt_dec = (t1 > t_a)
+            ? (t_sat_myr / 0.23) * (pow(t_a / t_sat_myr, -0.23) - pow(t1 / t_sat_myr, -0.23))
+            : 0.0;
+        double dt_eff = dt_sat + dt_dec;
+        if (dt_eff > 0.0) {
+            double m1_c = m1 < 0.1 ? 0.1 : (m1 > 3.0 ? 3.0 : m1);
+            double l_ratio = pow(m1_c, 3.5);
+            double ome2 = 1.0 - e * e;
+            if (ome2 < 1.0e-8) ome2 = 1.0e-8;
+            double rp3 = r_p * r_p * r_p;
+            double A_xuv = HJ_XUV_COEFF * xuv_eff * l_ratio * rp3 / (a * a * sqrt(ome2));
+            double m2_sq = m2 * m2 - 2.0 * A_xuv * dt_eff;
+            m2 = (m2_sq > m_core * m_core) ? sqrt(m2_sq) : m_core;
+        }
+    }
+
+    /* 2) Partial Roche-lobe overflow for grazing orbits (R_td <= q < rlof_factor * R_td) */
+    if (rlof_factor > 1.0 && tau_rlof_myr > 0.0 && m2 > m_core) {
+        double r_td = hj_r_td_from_rp(r_p, m1, m2, eta);
+        double q = a * (1.0 - e);
+        if (q >= r_td && q < rlof_factor * r_td) {
+            double x = (rlof_factor - q / r_td) / (rlof_factor - 1.0);
+            double rate_rlof = (x * x) / tau_rlof_myr;
+            m2 = m_core + (m2 - m_core) * exp(-rate_rlof * (t1 - t0));
+        }
+    }
+
+    /* 3) Envelope-stripping radius contraction below giant-planet plateau (0.3 M_J) */
+    if (m2 < m2_init && m2 < 3.0e-4) {
+        double denom = 3.0e-4 - m_core;
+        double frac = denom > 0.0 ? (m2 - m_core) / denom : 0.0;
+        if (frac < 0.0) frac = 0.0;
+        else if (frac > 1.0) frac = 1.0;
+        double r_target = r_p0 * (0.25 + 0.75 * cbrt(frac));
+        if (r_target < r_p) {
+            *r_p_io = r_target;
+        }
+    }
+
+    *m2_io = m2;
+}
+
 #endif /* HJ_ENGINE_TIDES_H */

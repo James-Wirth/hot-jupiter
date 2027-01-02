@@ -178,6 +178,7 @@ def sample_initial_conditions(
     state.m1[:] = sample_m1(n, rng, config.imf)
     state.m1_final[:] = state.m1
     state.m2[:] = sample_m2(n, rng, config.planet, arch)
+    state.m2_final[:] = state.m2
     state.r_p[:] = sample_planet_radius(state.m2, config.planet, arch)
     state.e[:] = state.e_init
     state.a[:] = state.a_init

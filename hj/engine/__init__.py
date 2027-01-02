@@ -15,6 +15,7 @@ import numpy as np
 import rebound
 
 from hj.config import (
+    ArchitectureConfig,
     EncounterConfig,
     EvolutionConfig,
     IMFConfig,
@@ -44,6 +45,8 @@ __all__ = [
     "evolve_perturber_mass",
     "apply_zlk_secular",
     "apply_cluster_tide_secular",
+    "apply_gas_disk",
+    "apply_planetary_mass_loss",
     "apply_tidal_exact",
     "apply_tidal_extended",
     "eval_encounter",
@@ -77,7 +80,7 @@ _DEFAULT_NUMERICS = NumericalSettings()
 _DEFAULT_TIDES = TidalConfig()
 
 _FULL_SIM_ARGTYPES = [
-    *([_DP] * 12),
+    *([_DP] * 13),
     _I32P,
     *([_DP] * 4),
     _I8P,
@@ -102,11 +105,12 @@ _FULL_SIM_ARGTYPES = [
     _DP,
     _DP,
     _DP,
+    _DP,
     *([_D] * 4),
     *([_DP] * 3),
     _I,
     *([_D] * 5),
-    *([_I] * 7),
+    *([_I] * 5),
     _D,
     _I,
     _I,
@@ -320,6 +324,12 @@ def _load_library() -> ctypes.CDLL | None:
         lib.hj_apply_cluster_tide_c.argtypes = [*([_D] * 8)]
         lib.hj_apply_cluster_tide_c.restype = _D
 
+        lib.hj_apply_gas_disk_c.argtypes = [*([_D] * 8), _DP, _DP]
+        lib.hj_apply_gas_disk_c.restype = None
+
+        lib.hj_apply_planetary_mass_loss_c.argtypes = [*([_D] * 15), _DP, _DP]
+        lib.hj_apply_planetary_mass_loss_c.restype = None
+
         lib.hj_apply_zlk_c.argtypes = [*([_D] * 8)]
         lib.hj_apply_zlk_c.restype = _D
 
@@ -532,6 +542,27 @@ def _pack_evo_vec(
     )
 
 
+def _pack_arch_vec(arch: ArchitectureConfig) -> np.ndarray:
+    return np.array(
+        [
+            float(arch.scattering_orbits),
+            float(int(arch.enable_zlk)),
+            float(int(arch.gas_disk_damping)),
+            arch.disk_lifetime_myr,
+            arch.disk_tau_e_myr,
+            arch.disk_tau_a_myr,
+            arch.disk_inner_edge_au,
+            float(int(arch.planetary_mass_loss)),
+            arch.xuv_efficiency,
+            arch.xuv_sat_time_myr,
+            arch.rlof_factor,
+            arch.rlof_timescale_myr,
+            arch.core_mass_msun,
+        ],
+        dtype=np.float64,
+    )
+
+
 def run_full_simulation(
     state: State,
     cluster: Cluster,
@@ -594,6 +625,7 @@ def run_full_simulation(
     tidal_vec = _pack_tidal_vec(pl, st, td)
     enc_vec = _pack_enc_vec(config.imf, st, ec)
     evo_vec = _pack_evo_vec(cluster, ev)
+    arch_vec = _pack_arch_vec(ar)
     r_p0 = np.ascontiguousarray(state.r_p, dtype=np.float64).copy()
     r_td, r_hj, r_wj = (
         np.ascontiguousarray(arr, dtype=np.float64)
@@ -615,6 +647,7 @@ def run_full_simulation(
         dp(state.m1),
         dp(state.m1_final),
         dp(state.m2),
+        dp(state.m2_final),
         dp(state.lagrange),
         dp(state.lagrange_final),
         dp(state.t),
@@ -652,6 +685,7 @@ def run_full_simulation(
         dp(tidal_vec),
         dp(enc_vec),
         dp(evo_vec),
+        dp(arch_vec),
         tbl.u_min,
         tbl.u_max,
         tbl.du,
@@ -670,8 +704,6 @@ def run_full_simulation(
         int(hybrid_switch),
         int(td.encounter_gr),
         int(td.encounter_tides),
-        int(ar.scattering_orbits),
-        int(ar.enable_zlk),
         float(time_total),
         int(max_steps),
         _resolve_n_threads(n_jobs),
@@ -752,6 +784,74 @@ def apply_cluster_tide_secular(
             float(dt_myr),
         )
     )
+
+
+def apply_gas_disk(
+    e: float,
+    a: float,
+    t0: float,
+    t1: float,
+    *,
+    t_disk: float = 5.0,
+    tau_e_myr: float = 0.1,
+    tau_a_myr: float = 3.0,
+    a_inner_au: float = 0.05,
+) -> tuple[float, float]:
+    out_e, out_a = _D(), _D()
+    _require_lib().hj_apply_gas_disk_c(
+        float(e),
+        float(a),
+        float(t0),
+        float(t1),
+        float(t_disk),
+        float(tau_e_myr),
+        float(tau_a_myr),
+        float(a_inner_au),
+        ctypes.byref(out_e),
+        ctypes.byref(out_a),
+    )
+    return float(out_e.value), float(out_a.value)
+
+
+def apply_planetary_mass_loss(
+    m2: float,
+    r_p: float,
+    m1: float,
+    a: float,
+    e: float,
+    t0: float,
+    t1: float,
+    *,
+    r_p0: float | None = None,
+    m2_init: float | None = None,
+    eta: float = 2.7,
+    xuv_efficiency: float = 0.1,
+    xuv_sat_time_myr: float = 100.0,
+    rlof_factor: float = 2.0,
+    rlof_timescale_myr: float = 10.0,
+    core_mass_msun: float = 3.0e-5,
+) -> tuple[float, float]:
+    out_m2, out_rp = _D(), _D()
+    _require_lib().hj_apply_planetary_mass_loss_c(
+        float(m2),
+        float(r_p),
+        float(r_p if r_p0 is None else r_p0),
+        float(m2 if m2_init is None else m2_init),
+        float(m1),
+        float(a),
+        float(e),
+        float(eta),
+        float(t0),
+        float(t1),
+        float(xuv_efficiency),
+        float(xuv_sat_time_myr),
+        float(rlof_factor),
+        float(rlof_timescale_myr),
+        float(core_mass_msun),
+        ctypes.byref(out_m2),
+        ctypes.byref(out_rp),
+    )
+    return float(out_m2.value), float(out_rp.value)
 
 
 def apply_zlk_secular(
