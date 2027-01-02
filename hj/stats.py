@@ -9,7 +9,7 @@ import pandas as pd
 from numpy.typing import ArrayLike
 from scipy.stats import binomtest, norm, t
 
-from hj.types import StopCode
+from hj.types import DAYS_PER_YEAR, StopCode
 
 __all__ = [
     "filter_outcomes",
@@ -23,6 +23,10 @@ __all__ = [
     "binomial_sample_size",
     "project_radius",
     "radius_histogram",
+    "orbital_period_days",
+    "obliquity_summary",
+    "field_vs_cluster_summary",
+    "mass_loss_summary",
 ]
 
 logger = logging.getLogger(__name__)
@@ -373,3 +377,121 @@ def radius_histogram(
         return empty
     lefts = [iv.left for iv in grouped.index.get_level_values(0)]
     return grouped, min(lefts), max(lefts)
+
+
+def orbital_period_days(df: pd.DataFrame) -> pd.Series:
+    """Keplerian orbital period [days] using final masses when available."""
+    m1 = df["m1_final"] if "m1_final" in df.columns else df["m1"]
+    m2 = df["m2_final"] if "m2_final" in df.columns else df["m2"]
+    a = pd.to_numeric(df["a"], errors="coerce")
+    m_tot = pd.to_numeric(m1, errors="coerce") + pd.to_numeric(m2, errors="coerce")
+    valid = (a > 0.0) & (m_tot > 0.0)
+    out = pd.Series(np.nan, index=df.index, dtype=np.float64, name="period_days")
+    out.loc[valid] = DAYS_PER_YEAR * np.sqrt((a.loc[valid] ** 3) / m_tot.loc[valid])
+    return out
+
+
+def obliquity_summary(
+    df: pd.DataFrame,
+    *,
+    include: Sequence[LabelOrEnum] = ("HJ", "WJ"),
+    kraft_mass_msun: float = 1.3,
+    misaligned_deg: float = 30.0,
+) -> pd.DataFrame:
+    """Summarize spin-orbit obliquities (deg) split across the Kraft break."""
+    if "obliquity" not in df.columns:
+        raise ValueError("DataFrame must contain an 'obliquity' column")
+    sub = filter_outcomes(df, include=include) if include else df
+    m1_col = "m1_final" if "m1_final" in sub.columns else "m1"
+    psi_deg = np.degrees(pd.to_numeric(sub["obliquity"], errors="coerce"))
+    m1_vals = pd.to_numeric(sub[m1_col], errors="coerce")
+    slices = {
+        "cool": psi_deg[m1_vals < kraft_mass_msun].dropna(),
+        "hot": psi_deg[m1_vals >= kraft_mass_msun].dropna(),
+        "all": psi_deg.dropna(),
+    }
+    rows = []
+    for regime, vals in slices.items():
+        n = len(vals)
+        rows.append(
+            {
+                "regime": regime,
+                "count": n,
+                "mean_deg": float(vals.mean()) if n else np.nan,
+                "median_deg": float(vals.median()) if n else np.nan,
+                "std_deg": float(vals.std(ddof=1)) if n > 1 else np.nan,
+                "misaligned_fraction": (
+                    float((vals > misaligned_deg).mean()) if n else np.nan
+                ),
+                "retrograde_fraction": float((vals > 90.0).mean()) if n else np.nan,
+            }
+        )
+    return pd.DataFrame(rows).set_index("regime")
+
+
+def field_vs_cluster_summary(df: pd.DataFrame) -> pd.DataFrame:
+    """Compare outcome probabilities between cluster-retained and escaped field systems."""
+    if "escaped" not in df.columns:
+        raise ValueError("DataFrame must contain an 'escaped' column")
+    total_all = len(df)
+    groups = {
+        "retained": df[df["escaped"] == 0],
+        "escaped": df[df["escaped"] == 1],
+        "all": df,
+    }
+    rows = []
+    for label, sub in groups.items():
+        n = len(sub)
+        probs = (
+            outcome_probabilities(sub) if n else {name: np.nan for name in _OUTCOMES}
+        )
+        esc_t = (
+            pd.to_numeric(sub["escape_time"], errors="coerce").dropna()
+            if "escape_time" in sub.columns
+            else pd.Series(dtype=float)
+        )
+        rows.append(
+            {
+                "population": label,
+                "count": n,
+                "fraction": n / total_all if total_all else np.nan,
+                "median_escape_time_myr": float(esc_t.median())
+                if len(esc_t)
+                else np.nan,
+                **probs,
+            }
+        )
+    return pd.DataFrame(rows).set_index("population")
+
+
+def mass_loss_summary(
+    df: pd.DataFrame,
+    *,
+    include: Sequence[LabelOrEnum] = ("HJ", "WJ"),
+    neptune_mass_msun: float = 1.0e-4,
+) -> pd.DataFrame:
+    """Summarize XUV/RLOF planetary mass stripping for selected outcomes."""
+    sub = filter_outcomes(df, include=include) if include else df
+    m2_init = pd.to_numeric(sub["m2"], errors="coerce")
+    m2_fin = (
+        pd.to_numeric(sub["m2_final"], errors="coerce")
+        if "m2_final" in sub.columns
+        else m2_init
+    )
+    mj_per_msun = 1.0e3  # 1 M_J = 1e-3 M_sun in codebase units
+    valid = (m2_init > 0.0) & np.isfinite(m2_fin)
+    m2_i = m2_init[valid]
+    m2_f = m2_fin[valid]
+    n = len(m2_i)
+    retained = m2_f / m2_i if n else pd.Series(dtype=float)
+    row = {
+        "count": n,
+        "median_m2_init_mj": float(m2_i.median() * mj_per_msun) if n else np.nan,
+        "median_m2_final_mj": float(m2_f.median() * mj_per_msun) if n else np.nan,
+        "median_mass_retained_frac": float(retained.median()) if n else np.nan,
+        "stripped_fraction": float((retained < 0.9).mean()) if n else np.nan,
+        "hot_neptune_fraction": float((m2_f <= neptune_mass_msun).mean())
+        if n
+        else np.nan,
+    }
+    return pd.DataFrame([row], index=pd.Index(["selected"], name="subset"))

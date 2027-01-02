@@ -10,7 +10,9 @@ import pandas as pd
 from hj.stats import (
     LabelOrEnum,
     _to_code,
+    field_vs_cluster_summary,
     filter_outcomes,
+    orbital_period_days,
     project_radius,
     radius_histogram,
 )
@@ -26,6 +28,9 @@ __all__ = [
     "plot_sma_distribution",
     "plot_sma_scatter",
     "plot_projected_probability",
+    "plot_obliquity_kraft_break",
+    "plot_mass_period",
+    "plot_field_vs_cluster_outcomes",
 ]
 
 logger = logging.getLogger(__name__)
@@ -232,3 +237,144 @@ def plot_projected_probability(
         xlabel="Projected $r_{\\bot}$ / pc",
         ylabel="Probability",
     )
+
+
+def plot_obliquity_kraft_break(
+    df: pd.DataFrame,
+    ax: Axes,
+    *,
+    include: Sequence[LabelOrEnum] = ("HJ", "WJ"),
+    kraft_mass_msun: float = 1.3,
+    bins: int = 18,
+) -> None:
+    """Plot spin-orbit obliquity distributions split across the Kraft break."""
+    sub = filter_outcomes(df, include=include) if include else df
+    m1_col = "m1_final" if "m1_final" in sub.columns else "m1"
+    psi_deg = np.degrees(pd.to_numeric(sub["obliquity"], errors="coerce"))
+    m1_vals = pd.to_numeric(sub[m1_col], errors="coerce")
+    edges = np.linspace(0.0, 180.0, bins + 1)
+
+    cool = psi_deg[m1_vals < kraft_mass_msun].dropna()
+    hot = psi_deg[m1_vals >= kraft_mass_msun].dropna()
+    if len(cool):
+        ax.hist(
+            cool,
+            bins=edges,
+            density=True,
+            histtype="step",
+            linewidth=1.8,
+            color="#1f77b4",
+            label=rf"Cool ($M_* < {kraft_mass_msun:.1f}\,M_\odot$)",
+        )
+    if len(hot):
+        ax.hist(
+            hot,
+            bins=edges,
+            density=True,
+            histtype="step",
+            linewidth=1.8,
+            color="#d62728",
+            label=rf"Hot ($M_* \geq {kraft_mass_msun:.1f}\,M_\odot$)",
+        )
+    ax.axvline(90.0, color="#666666", linestyle="--", linewidth=1.0)
+    ax.set(
+        xlim=(0.0, 180.0),
+        xlabel=r"Spin–orbit obliquity $\psi$ / deg",
+        ylabel="Density",
+    )
+    if len(cool) or len(hot):
+        ax.legend(frameon=False)
+
+
+def plot_mass_period(
+    df: pd.DataFrame,
+    ax: Axes,
+    *,
+    include: Sequence[LabelOrEnum] = ("HJ", "WJ", "NM"),
+    xrange: tuple[float, float] = (0.5, 200.0),
+    yrange: tuple[float, float] = (1e-2, 15.0),
+) -> None:
+    """Plot final planet mass (M_J) vs orbital period (days) with mass-loss tracks."""
+    sub = filter_outcomes(df, include=include) if include else df
+    if sub.empty:
+        return
+    periods = orbital_period_days(sub)
+    m2_i = pd.to_numeric(sub["m2"], errors="coerce") * 1.0e3
+    m2_f = (
+        pd.to_numeric(sub["m2_final"], errors="coerce") * 1.0e3
+        if "m2_final" in sub.columns
+        else m2_i
+    )
+    plot_df = sub.assign(_period=periods, _m2_i=m2_i, _m2_f=m2_f).dropna(
+        subset=["_period", "_m2_f"]
+    )
+    stripped = plot_df[plot_df["_m2_f"] < 0.95 * plot_df["_m2_i"]]
+    if not stripped.empty:
+        ax.vlines(
+            stripped["_period"],
+            stripped["_m2_f"],
+            stripped["_m2_i"],
+            colors="#888888",
+            alpha=0.35,
+            linewidth=0.8,
+            zorder=1,
+        )
+    for z, (_, hex_color, name, grp) in enumerate(
+        _iter_outcome_slices(plot_df, include), start=2
+    ):
+        if grp.empty:
+            continue
+        ax.scatter(
+            grp["_period"],
+            grp["_m2_f"],
+            s=10,
+            color=hex_color,
+            label=name,
+            zorder=z,
+            edgecolors="none",
+            rasterized=True,
+        )
+    ax.set(
+        xscale="log",
+        yscale="log",
+        xlim=xrange,
+        ylim=yrange,
+        xlabel=r"Orbital period $P$ / days",
+        ylabel=r"Final planet mass $m_p / M_J$",
+    )
+    ax.legend(frameon=False)
+
+
+def plot_field_vs_cluster_outcomes(
+    df: pd.DataFrame,
+    ax: Axes,
+    *,
+    outcomes: Sequence[LabelOrEnum] = ("HJ", "WJ", "TD", "ION"),
+) -> None:
+    """Grouped bar chart of outcome probabilities for retained vs escaped field systems."""
+    summary = field_vs_cluster_summary(df)
+    labels = [_ID_TO_LABEL[_to_code(o)] for o in outcomes]
+    x = np.arange(len(labels), dtype=np.float64)
+    width = 0.36
+    ret_vals = [float(summary.loc["retained", lbl]) for lbl in labels]
+    esc_vals = [float(summary.loc["escaped", lbl]) for lbl in labels]
+    ax.bar(
+        x - 0.5 * width,
+        np.nan_to_num(ret_vals),
+        width=width,
+        color="#1f77b4",
+        label="Cluster-retained",
+    )
+    ax.bar(
+        x + 0.5 * width,
+        np.nan_to_num(esc_vals),
+        width=width,
+        color="#ff7f0e",
+        label="Escaped (field)",
+    )
+    ax.set(
+        xticks=x,
+        xticklabels=labels,
+        ylabel="Outcome probability",
+    )
+    ax.legend(frameon=False)

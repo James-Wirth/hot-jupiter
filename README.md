@@ -168,7 +168,7 @@ Simulations execute in a compiled C99 engine (`hj/engine/`) linked directly agai
 
 ## Configuration &amp; CLI Reference
 
-All experiments are driven by TOML files. Start from [configs/example.toml](configs/example.toml) or [configs/47_tuc.toml](configs/47_tuc.toml) (place personal configs in `configs/local/`, which is gitignored):
+All experiments are driven by TOML files. Start from [configs/example.toml](configs/example.toml), [configs/47_tuc.toml](configs/47_tuc.toml), or the extended-physics presets ([configs/ngc6397.toml](configs/ngc6397.toml), [configs/m67.toml](configs/m67.toml), [configs/ymc.toml](configs/ymc.toml))—place personal configs in `configs/local/`, which is gitignored:
 
 ```sh
 mkdir -p configs/local
