@@ -82,13 +82,67 @@ hj paired configs/example.toml \
     --resume
 ```
 
+## Extended Physics Modules
+
+Beyond the baseline paper model (single-planet equilibrium tides in a static-IMF Plummer cluster), `main` provides four opt-in physics modules configured via optional TOML sections. All new features default to `false` / `0.0`, so existing configs such as [configs/47_tuc.toml](configs/47_tuc.toml) remain runnable with zero overhead on the exact $O(1)$ equilibrium-tide path.
+
+- **`[tides]` — Tidal & Dissipation Physics**
+  - **Chaotic / dynamical $f$-mode tides** (`chaotic_tides`): Vick, Lai & Anderson (2019) / Wu (2018) $l = m = 2$ diffusive dissipation above the chaos threshold $\Delta\hat{P} \ge 1$, self-quenching back into equilibrium tides as $a$ shrinks.
+  - **Tidal inflation & radius feedback** (`tidal_inflation`): Couples planetary tidal heating and Kelvin–Helmholtz cooling of $R_p(t)$, feeding back into both the $R_p^5$ tidal rate and $R_{\text{td}}(R_p)$ (enabling inflation-induced tidal disruption).
+  - **Stellar tides & post-HJ inspiral** (`stellar_tides`): Goldreich & Soter (1966) / Hut (1981) stellar equilibrium tides parameterized by $Q'_*$, continuing evolution of circularized planets until `time_myr` or Roche-limit inspiral (`TD`).
+  - **In-encounter 1PN GR & tidal forces** (`encounter_gr`, `encounter_tides`): COM-conserving 1PN General Relativity and 3D Hut (1981) tidal accelerations applied natively inside REBOUND IAS15 encounters.
+
+- **`[encounters]` — Encounter & Scattering Physics**
+  - **Flux- & focusing-weighted sampling** (`flux_weighted_sampling`): Adaptive maximum pericentre $r_{p,\max}(a)$ with exact Safronov focusing $\Theta = G\bar{m}_{\text{tot}}/(r_{p,\max}\sigma_{\text{rel}}^2)$ and rejection-free two-component $\text{Gamma}(2)/\text{Exp}(1)$ velocity sampling.
+  - **Planet exchange / capture** (`allow_exchange`): Tracks planets captured onto perturber stars after ionization from their original host (`m1_final`, `n_exchanges`).
+  - **3D spin–orbit obliquity** (`track_obliquity`): Evolves the host spin axis in the planet's instantaneous orbital frame across both analytic quadrupole tilts and direct N-body encounters (`obliquity`).
+  - **Binary perturbers** (`binary_fraction`): 2+2 REBOUND IAS15 scattering with log-uniform $a_{\text{bin}}$ and thermal $e_{\text{bin}}$, falling back to point-mass COM when $r_p / a_{\text{bin}}$ exceeds `tidal_threshold`.
+
+- **`[evolution]` — Cluster Dynamics & Stellar Evolution**
+  - **Time-evolving perturber IMF** (`evolving_perturber_imf`): Maps ZAMS perturbers through MS lifetimes and a WD/NS/BH Initial–Final Mass Relation with configurable natal-kick retention fractions.
+  - **Radial diffusion & mass segregation** (`radial_diffusion`): Discrete-time Ornstein–Uhlenbeck mixing in $\mathrm{logit}(L)$ on the cluster relaxation timescale with mass-segregation drift toward the core for heavier hosts (`lagrange_final`).
+  - **Host-star evolution** (`host_stellar_evolution`): MS $\to$ RGB/AGB radius expansion (engulfing close planets as `TD`) $\to$ adiabatic envelope mass loss ($a \to a\,m_{1,\text{old}}/m_{1,\text{rem}}$) onto a compact remnant.
+  - **External cluster models (`TabulatedCluster`)**: Interpolates arbitrary `(lagrange, t)` grids (e.g., from CMC or MOCCA snapshots) natively on the C engine.
+
+- **`[architecture]` — Planetary System Architecture**
+  - **Giant-planet mass–radius distributions** (`sample_planet_mass`, `mass_radius_relation`): Power-law giant-planet mass function with per-planet baseline radius $R_{p,0}(m_2) \propto m_2^{\gamma_R}$.
+  - **External FUV photoevaporation** (`photoevaporation`): Truncates initial semi-major axes as a function of initial cluster radius $r(t=0)$.
+  - **Two-planet systems** (`companion_fraction`): 4-body flyby integrations (`star + 2 planets + perturber`), Gladman (1993) Hill-instability-triggered 3-body planet–planet scattering (`n_scatterings`, `companion_survived`), and quadrupole von Zeipel–Lidov–Kozai (ZLK) secular excitation with 1PN GR quenching (`enable_zlk`).
+
+Example optional TOML blocks to enable extended physics:
+
+```toml
+[tides]
+chaotic_tides = true
+tidal_inflation = true
+stellar_tides = true
+encounter_gr = true
+
+[encounters]
+flux_weighted_sampling = true
+allow_exchange = true
+track_obliquity = true
+binary_fraction = 0.1
+
+[evolution]
+evolving_perturber_imf = true
+radial_diffusion = true
+host_stellar_evolution = true
+
+[architecture]
+sample_planet_mass = true
+mass_radius_relation = true
+photoevaporation = true
+companion_fraction = 0.5
+```
+
 ## Engine
 
 Simulations run on a compiled C99 engine (`hj/engine/`) linked directly against the installed REBOUND library (auto-compiled on first import via `cc`):
 
-- **Work-stealing `pthread` pool:** Evolves each system from $t = 0$ to termination with densest core systems scheduled first and one reused `reb_simulation` per worker thread.
-- **Exact $O(1)$ equilibrium tides:** Exploits the angular-momentum invariant $\alpha = a(1 - e^2)$ via a precomputed cubic Hermite lookup table with Newton inversion, conserving $a(1 - e^2)$ to machine precision.
-- **Direct REBOUND C API:** Runs IAS15 in C with early exit on tidal disruption ($r_{12} < R_{\text{td}}$).
+- **Work-stealing `pthread` pool:** Evolves each system from $t = 0$ to termination with densest core systems scheduled first, deterministic per-system `SplitMix64` RNG streams (thread-invariant across `n_jobs`), and one reused `reb_simulation` per worker thread.
+- **Exact $O(1)$ & coupled adaptive tides:** Uses a precomputed cubic Hermite lookup table with Newton inversion for pure equilibrium tides (conserving $\alpha = a(1 - e^2)$ to machine precision), automatically switching to an adaptive Dormand–Prince 5(4) solver in $(u, \ln a, r_p)$ when chaotic tides, tidal inflation, or eccentric stellar tides are enabled.
+- **Direct REBOUND C API:** Runs 3-body and 4-body IAS15 integrations in C with early exit on tidal disruption ($r_{12} < R_{\text{td}}$) and optional native 1PN GR / tidal `additional_forces`.
 
 ## Reproducing Wirth, Clarke & Winter (2025)
 
