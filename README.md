@@ -51,8 +51,6 @@ python -m pip install -e .
 
 ## Quickstart
 
-### CLI
-
 Run a simulation batch from a TOML configuration (see [configs/47_tuc.toml](configs/47_tuc.toml) or [configs/example.toml](configs/example.toml)):
 
 ```sh
@@ -70,35 +68,11 @@ hj paired configs/example.toml \
     --resume
 ```
 
-### Python API
-
-```python
-import hj
-from hj.stats import outcome_probabilities
-
-exp = hj.ExperimentConfig.from_toml("configs/47_tuc.toml")
-result = hj.simulate_experiment(exp)
-
-probs = outcome_probabilities(result.df, r_max=exp.cluster.r_max)
-print(probs)
-```
-
 ---
 
 ## Physical Model &amp; Outcomes
 
 Stellar flybys excite orbital eccentricity through a random walk in angular momentum. When a planet's pericentre approaches its host star, tidal dissipation rapidly circularises the orbit into a Hot or Warm Jupiter—unless the planet crosses the Roche limit or is stripped from its host.
-
-<p align="center">
-  <img src="https://github.com/user-attachments/files/21801314/show_paths_mnras.pdf" alt="Example phase-space paths" width="80%">
-</p>
-
-<p align="center">
-  <sub>
-    Example phase-space trajectories for four outcomes:
-    Hot Jupiter (HJ), Warm Jupiter (WJ), Tidal Disruption (TD), and No Migration (NM).
-  </sub>
-</p>
 
 Each system terminates in one of five mutually exclusive outcomes:
 
