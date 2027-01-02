@@ -4,7 +4,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from hj import core
+from hj import engine
+from hj.types import G
 from hj.validation import (
     EncounterSettings,
     benchmark_encounters,
@@ -65,14 +66,15 @@ def test_convergence_summary_reports_tails_and_zero_event_uncertainty():
 def test_encounter_phase_is_anchored_at_pericentre():
     encounter = fast_encounter()
     for xi in (1e-3, 1e-5):
-        sim, duration = core._create_encounter_simulation(
+        res = engine.eval_encounter(
             *encounter.arguments(),
             encounter.mean_anomaly_at_pericentre,
             xi=xi,
             phase_at_pericentre=True,
+            integrate=False,
+            need_state=True,
         )
-        initial_orbit = sim.particles[1].orbit(primary=sim.particles[0])
-        phase_at_pericentre = initial_orbit.M + initial_orbit.n * duration / 2
+        phase_at_pericentre = res["init_M"] + res["init_n"] * res["duration"] / 2
         difference = np.angle(
             np.exp(1j * (phase_at_pericentre - encounter.mean_anomaly_at_pericentre))
         )
@@ -95,16 +97,22 @@ def test_ias15_agrees_with_independent_cartesian_integration():
 def test_production_and_diagnostic_encounters_share_integration():
     encounter = fast_encounter()
     settings = EncounterSettings()
-    _, duration = core._create_encounter_simulation(
+    duration = engine.eval_encounter(
         *encounter.arguments(),
         0.0,
-    )
-    mean_motion = np.sqrt(core.G * (encounter.m1 + encounter.m2) / encounter.a**3)
+        integrate=False,
+        need_state=False,
+    )["duration"]
+    mean_motion = np.sqrt(G * (encounter.m1 + encounter.m2) / encounter.a**3)
     start_phase = encounter.mean_anomaly_at_pericentre - mean_motion * duration / 2
-    delta_e, delta_a = core.nbody_encounter_de(*encounter.arguments(), start_phase)
+    res = engine.eval_encounter(*encounter.arguments(), start_phase, need_state=False)
     diagnostics = integrate_encounter(encounter, settings)
-    assert delta_e == pytest.approx(diagnostics["delta_e"], abs=1e-14)
-    assert delta_a == pytest.approx(diagnostics["delta_a"], abs=1e-14)
+    assert res["final_e"] - encounter.e == pytest.approx(
+        diagnostics["delta_e"], abs=1e-14
+    )
+    assert res["final_a"] - encounter.a == pytest.approx(
+        diagnostics["delta_a"], abs=1e-14
+    )
 
 
 def test_convergence_against_identical_reference_has_zero_error():

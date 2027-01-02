@@ -2,17 +2,15 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from hj.diagnostics import outcome_diagnostics
-from hj.results import Results
+from hj.stats import outcome_diagnostics
 
 
-def test_result_diagnostics_use_the_requested_radius_selection():
+def test_diagnostics_use_the_requested_radius_selection():
     df = pd.DataFrame(
         {"r": [1.0, 200.0], "e": [-0.2, 0.3], "a": [5.0, 1.0], "stop_code": [0, 0]}
     )
-    results = Results(df)
-    assert results.compute_outcome_diagnostics().loc["ALL", "total"] == 1
-    assert results.compute_outcome_diagnostics(r_max=300).loc["ALL", "total"] == 2
+    assert outcome_diagnostics(df, r_max=100.0).loc["ALL", "total"] == 1
+    assert outcome_diagnostics(df, r_max=300.0).loc["ALL", "total"] == 2
 
 
 def test_diagnostics_expose_negative_analytic_eccentricities():

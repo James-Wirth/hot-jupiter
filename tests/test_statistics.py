@@ -3,9 +3,10 @@ import pandas as pd
 import pytest
 from scipy.stats import binomtest, t
 
-from hj.statistics import (
+from hj.stats import (
     binomial_sample_size,
     outcome_intervals,
+    paired_outcome_transitions,
     paired_replicate_comparison,
     replicate_intervals,
     replicate_probabilities,
@@ -112,8 +113,6 @@ def test_sample_size_scales_with_requested_precision():
 
 
 def test_paired_transition_counts_align_systems():
-    from hj.statistics import paired_outcome_transitions
-
     baseline = population([1, 2])
     treatment = population([3, 2]).sample(frac=1, random_state=42)
     result = paired_outcome_transitions(treatment, baseline)
@@ -124,8 +123,6 @@ def test_paired_transition_counts_align_systems():
 
 
 def test_transition_counts_reject_unmatched_or_duplicate_systems():
-    from hj.statistics import paired_outcome_transitions
-
     baseline = population([1, 2])
     with pytest.raises(ValueError, match="identical paired"):
         paired_outcome_transitions(baseline.iloc[:-1], baseline)
@@ -134,7 +131,5 @@ def test_transition_counts_reject_unmatched_or_duplicate_systems():
 
 
 def test_empty_paired_transitions_have_zero_counts():
-    from hj.statistics import paired_outcome_transitions
-
     empty = population([1]).iloc[:0]
     assert paired_outcome_transitions(empty, empty).to_numpy().sum() == 0

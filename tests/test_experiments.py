@@ -4,8 +4,8 @@ from dataclasses import replace
 import pandas as pd
 import pytest
 
-from hj import HJModel, NumericalSettings, evolution
-from hj.experiments import run_paired_experiment
+from hj import NumericalSettings, load_runs, paired, run_and_save
+from hj.paired import run_paired_experiment
 from tests.conftest import make_test_cluster, make_test_model_config
 
 
@@ -70,18 +70,18 @@ def test_resume_can_extend_replicate_prefix(tmp_path):
 def test_interrupted_pair_is_resumed_without_repeating_its_baseline(
     tmp_path, monkeypatch
 ):
-    original = HJModel.run
+    original = paired.run_and_save
     failed = False
 
-    def interrupt(self, *args, **kwargs):
+    def interrupt(exp_dir, *args, **kwargs):
         nonlocal failed
-        if self.name == "treatment" and not failed:
+        if exp_dir.name == "treatment" and not failed:
             failed = True
             raise RuntimeError("interrupted treatment")
-        return original(self, *args, **kwargs)
+        return original(exp_dir, *args, **kwargs)
 
     path = tmp_path / "study"
-    monkeypatch.setattr(HJModel, "run", interrupt)
+    monkeypatch.setattr(paired, "run_and_save", interrupt)
     with pytest.raises(RuntimeError, match="interrupted"):
         run_study(path)
     baseline = next(path.glob("baseline/run_*/results.parquet"))
@@ -92,7 +92,7 @@ def test_interrupted_pair_is_resumed_without_repeating_its_baseline(
 
 
 def test_cutoff_pair_requires_shared_pericentre_phase(tmp_path):
-    baseline = NumericalSettings()
+    baseline = NumericalSettings(phase_at_pericentre=False)
     treatment = replace(baseline, encounter_xi=1e-6)
     with pytest.raises(ValueError, match="align phases"):
         run_study(
@@ -105,15 +105,23 @@ def test_cutoff_pair_requires_shared_pericentre_phase(tmp_path):
 def test_step_limit_failure_is_recorded_instead_of_counted_as_no_migration(
     tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(evolution, "_MAX_STEPS", 0)
-    model = HJModel("failed", tmp_path)
+    import hj.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "_MAX_STEPS", 0)
+    exp_dir = tmp_path / "failed"
     with pytest.raises(RuntimeError, match="active systems"):
-        model.run(
-            100.0, 4, make_test_cluster(), make_test_model_config(), seed=42, n_jobs=1
+        run_and_save(
+            exp_dir,
+            make_test_cluster(),
+            make_test_model_config(),
+            num_systems=4,
+            time_myr=100.0,
+            seed=42,
+            n_jobs=1,
         )
-    metadata = json.loads((tmp_path / "failed/run_000/metadata.json").read_text())
+    metadata = json.loads((exp_dir / "run_000/metadata.json").read_text())
     assert metadata["status"] == "failed"
-    assert model.df.empty
+    assert load_runs(exp_dir).empty
 
 
 def test_incomplete_results_are_excluded_from_aggregation(tmp_path):
@@ -121,4 +129,4 @@ def test_incomplete_results_are_excluded_from_aggregation(tmp_path):
     path.mkdir(parents=True)
     pd.DataFrame({"r": [1.0], "stop_code": [0]}).to_parquet(path / "results.parquet")
     (path / "metadata.json").write_text(json.dumps({"status": "failed"}))
-    assert HJModel("failed", tmp_path).df.empty
+    assert load_runs(tmp_path / "failed").empty

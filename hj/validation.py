@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import argparse
 import json
 import math
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import perf_counter
@@ -10,14 +10,13 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-import rebound
 from scipy.integrate import solve_ivp
 from scipy.stats import binomtest
 
-from hj import core
+from hj import engine
 from hj.config import NumericalSettings, PlanetConfig
-from hj.constants import G
-from hj.provenance import runtime_metadata
+from hj.io import runtime_metadata
+from hj.types import G
 
 __all__ = [
     "Encounter",
@@ -26,10 +25,18 @@ __all__ = [
     "benchmark_encounters",
     "encounter_convergence",
     "summarize_convergence",
-    "main",
+    "run_validation_study",
 ]
 
 _DEFAULT_NUMERICS = NumericalSettings()
+_REGIMES = [
+    ("weak_slow", 2.0, 60.0, 0.3, 1.0),
+    ("fast", 12.0, 15.0, 0.3, 1.0),
+    ("penetrating", 3.0, 8.0, 0.3, 5.0),
+    ("high_e", 5.0, 20.0, 0.99, 1.0),
+    ("tidal_boundary", 3.0, 27.0, 0.6, 1.5),
+    ("wide_planet", 6.0, 25.0, 0.6, 20.0),
+]
 
 
 @dataclass(frozen=True)
@@ -48,9 +55,9 @@ class Encounter:
     mean_anomaly_at_pericentre: float
 
     def __post_init__(self) -> None:
-        values = asdict(self)
-        values.pop("name")
-        if not self.name or not all(math.isfinite(v) for v in values.values()):
+        vals = asdict(self)
+        vals.pop("name")
+        if not self.name or not all(math.isfinite(v) for v in vals.values()):
             raise ValueError("Encounter requires a name and finite parameters")
         if min(self.v_infty, self.b, self.a, self.m1, self.m2, self.m3) <= 0:
             raise ValueError(
@@ -59,9 +66,7 @@ class Encounter:
         if not 0 <= self.e < 1 or not 0 <= self.inc <= math.pi:
             raise ValueError("Require 0 <= eccentricity < 1 and 0 <= inclination <= pi")
 
-    def arguments(
-        self,
-    ) -> tuple[float, float, float, float, float, float, float, float, float, float]:
+    def arguments(self) -> tuple[float, ...]:
         return (
             self.v_infty,
             self.b,
@@ -86,64 +91,54 @@ class EncounterSettings:
             raise ValueError("Require 0 < xi < 1 and finite epsilon > 0")
 
 
-def _cartesian_state(
-    sim: rebound.Simulation,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    masses = np.array([p.m for p in sim.particles])
-    positions = np.array([p.xyz for p in sim.particles])
-    velocities = np.array([p.vxyz for p in sim.particles])
-    return masses, positions, velocities
-
-
 def _invariants(
-    masses: np.ndarray, positions: np.ndarray, velocities: np.ndarray
+    masses: np.ndarray, state18: np.ndarray
 ) -> tuple[float, float, np.ndarray, float]:
-    kinetic = float(np.sum(masses[:, None] * velocities**2) / 2)
+    pos, vel = state18[:9].reshape(3, 3), state18[9:].reshape(3, 3)
+    kinetic = float(np.sum(masses[:, None] * vel**2) / 2)
     potential = sum(
-        -G * masses[i] * masses[j] / np.linalg.norm(positions[j] - positions[i])
-        for i in range(len(masses))
-        for j in range(i + 1, len(masses))
+        -G * masses[i] * masses[j] / np.linalg.norm(pos[j] - pos[i])
+        for i in range(3)
+        for j in range(i + 1, 3)
     )
-    angular_momenta = masses[:, None] * np.cross(positions, velocities)
+    ang = masses[:, None] * np.cross(pos, vel)
     return (
         kinetic + potential,
         kinetic + abs(potential),
-        angular_momenta.sum(axis=0),
-        float(np.linalg.norm(angular_momenta, axis=1).sum()),
+        ang.sum(axis=0),
+        float(np.linalg.norm(ang, axis=1).sum()),
     )
+
+
+def _two_body_orbit(
+    m_primary: float, m_secondary: float, r_vec: np.ndarray, v_vec: np.ndarray
+) -> tuple[float, float]:
+    mu = G * (m_primary + m_secondary)
+    r = float(np.linalg.norm(r_vec))
+    v2 = float(np.dot(v_vec, v_vec))
+    h = np.cross(r_vec, v_vec)
+    e = float(np.linalg.norm(np.cross(v_vec, h) / mu - r_vec / r))
+    a = 1.0 / (2.0 / r - v2 / mu)
+    return a, e
 
 
 def _integrate_dop853(
-    sim: rebound.Simulation, duration: float, rtol: float, atol: float
-) -> None:
-    masses, positions, velocities = _cartesian_state(sim)
+    masses: np.ndarray, init18: np.ndarray, duration: float, rtol: float, atol: float
+) -> np.ndarray:
+    def deriv(_t: float, state: np.ndarray) -> np.ndarray:
+        r = state[:9].reshape(3, 3)
+        disp = r[None, :, :] - r[:, None, :]
+        dist2 = np.sum(disp**2, axis=2)
+        np.fill_diagonal(dist2, np.inf)
+        acc = G * np.sum(disp * (masses[None, :] / dist2**1.5)[:, :, None], axis=1)
+        return np.concatenate((state[9:], acc.ravel()))
 
-    def derivative(time: float, state: np.ndarray) -> np.ndarray:
-        positions = state[:9].reshape(3, 3)
-        displacement = positions[None, :, :] - positions[:, None, :]
-        distance_squared = np.sum(displacement**2, axis=2)
-        np.fill_diagonal(distance_squared, np.inf)
-        acceleration = G * np.sum(
-            displacement * (masses[None, :] / distance_squared**1.5)[:, :, None],
-            axis=1,
-        )
-        return np.concatenate((state[9:], acceleration.ravel()))
-
-    solution = solve_ivp(
-        derivative,
-        (0.0, duration),
-        np.concatenate((positions.ravel(), velocities.ravel())),
-        method="DOP853",
-        rtol=rtol,
-        atol=atol,
+    sol = solve_ivp(
+        deriv, (0.0, duration), init18, method="DOP853", rtol=rtol, atol=atol
     )
-    if not solution.success:
-        raise RuntimeError(solution.message)
-    final = solution.y[:, -1]
-    for i, particle in enumerate(sim.particles):
-        particle.xyz = final[3 * i : 3 * i + 3]
-        particle.vxyz = final[9 + 3 * i : 12 + 3 * i]
-    sim.t = duration
+    if not sol.success:
+        raise RuntimeError(sol.message)
+    return sol.y[:, -1]
 
 
 def integrate_encounter(
@@ -160,47 +155,42 @@ def integrate_encounter(
         raise ValueError("Integrator must be ias15 or dop853")
     if not all(math.isfinite(v) and v > 0 for v in (rtol, atol)):
         raise ValueError("DOP853 tolerances must be finite and positive")
+
     start = perf_counter()
-    sim, duration = core._create_encounter_simulation(
+    c_res = engine.eval_encounter(
         *encounter.arguments(),
         encounter.mean_anomaly_at_pericentre,
         xi=settings.xi,
         epsilon=settings.epsilon,
         phase_at_pericentre=True,
+        integrate=(integrator == "ias15"),
+        need_state=True,
     )
-    initial_energy, energy_scale, initial_angular, angular_scale = _invariants(
-        *_cartesian_state(sim)
-    )
+    masses = np.array([encounter.m1, encounter.m2, encounter.m3], dtype=np.float64)
+    init18 = c_res["init_state"]
+    duration = c_res["duration"]
+    e0, e_scale, l0, l_scale = _invariants(masses, init18)
+
     if integrator == "ias15":
-        sim.integrate(duration)
+        final18 = c_res["final_state"]
+        final_e, final_a = c_res["final_e"], c_res["final_a"]
+        perturber_bound = c_res["perturber_bound"]
     else:
-        _integrate_dop853(sim, duration, rtol, atol)
-    final_energy, _, final_angular, _ = _invariants(*_cartesian_state(sim))
-    orbit = sim.particles[1].orbit(primary=sim.particles[0])
-    other_orbit = sim.particles[1].orbit(primary=sim.particles[2])
-    analytic_valid, analytic_delta_e = core._analytic_encounter_de(
-        *encounter.arguments()
-    )
-    a_pert, e_pert, r_p = core._perturber_orbit(
-        encounter.v_infty,
-        encounter.b,
-        encounter.m1,
-        encounter.m2,
-        encounter.m3,
-    )
-    baseline_duration = core._integration_time(
-        a_pert,
-        e_pert,
-        r_p,
-        encounter.m1,
-        encounter.m2,
-        encounter.m3,
-    )
-    q = orbit.a * (1.0 - orbit.e)
-    host_bound = orbit.a > 0 and orbit.e < 1
+        final18 = _integrate_dop853(masses, init18, duration, rtol, atol)
+        pos1, vel1 = final18[:9].reshape(3, 3), final18[9:].reshape(3, 3)
+        final_a, final_e = _two_body_orbit(
+            encounter.m1, encounter.m2, pos1[1] - pos1[0], vel1[1] - vel1[0]
+        )
+        other_a, other_e = _two_body_orbit(
+            encounter.m3, encounter.m2, pos1[1] - pos1[2], vel1[1] - vel1[2]
+        )
+        perturber_bound = other_a > 0 and other_e < 1
+
+    e1, _, l1, _ = _invariants(masses, final18)
+    q = final_a * (1.0 - final_e)
+    host_bound = final_a > 0 and final_e < 1
     pl = PlanetConfig() if planet is None else planet
-    tidal_radius = pl.eta * pl.radius * (encounter.m1 / encounter.m2) ** (1.0 / 3.0)
-    endpoint_class = "ION" if not host_bound else "TD" if q < tidal_radius else "BOUND"
+    r_td = pl.eta * pl.radius * (encounter.m1 / encounter.m2) ** (1.0 / 3.0)
     return {
         **asdict(encounter),
         **asdict(settings),
@@ -209,23 +199,22 @@ def integrate_encounter(
         "dop853_atol": atol if integrator == "dop853" else None,
         "duration_years": duration,
         "runtime_seconds": perf_counter() - start,
-        "tidal_ratio": r_p / encounter.a,
-        "slowness_at_default_xi": baseline_duration
+        "tidal_ratio": c_res["r_p"] / encounter.a,
+        "slowness_at_default_xi": c_res["base_duration"]
         / math.sqrt(encounter.a**3 / (encounter.m1 + encounter.m2)),
-        "analytic_valid": bool(analytic_valid),
-        "analytic_delta_e": analytic_delta_e,
-        "delta_e": orbit.e - encounter.e,
-        "delta_a": orbit.a - encounter.a,
-        "final_e": orbit.e,
-        "final_a": orbit.a,
+        "analytic_valid": c_res["analytic_valid"],
+        "analytic_delta_e": c_res["analytic_delta_e"],
+        "delta_e": final_e - encounter.e,
+        "delta_a": final_a - encounter.a,
+        "final_e": final_e,
+        "final_a": final_a,
         "final_q": q,
         "host_bound": host_bound,
-        "endpoint_class": endpoint_class,
-        "perturber_bound_at_endpoint": other_orbit.a > 0 and other_orbit.e < 1,
-        "endpoint_energy_error_scaled": abs(final_energy - initial_energy)
-        / energy_scale,
+        "endpoint_class": "ION" if not host_bound else "TD" if q < r_td else "BOUND",
+        "perturber_bound_at_endpoint": perturber_bound,
+        "endpoint_energy_error_scaled": abs(e1 - e0) / e_scale,
         "endpoint_angular_momentum_error_scaled": float(
-            np.linalg.norm(final_angular - initial_angular) / angular_scale
+            np.linalg.norm(l1 - l0) / l_scale
         ),
     }
 
@@ -233,36 +222,26 @@ def integrate_encounter(
 def benchmark_encounters(seed: int = 42, phases: int = 2) -> list[Encounter]:
     if phases < 1:
         raise ValueError("phases must be positive")
-    regimes = [
-        ("weak_slow", 2.0, 60.0, 0.3, 1.0),
-        ("fast", 12.0, 15.0, 0.3, 1.0),
-        ("penetrating", 3.0, 8.0, 0.3, 5.0),
-        ("high_e", 5.0, 20.0, 0.99, 1.0),
-        ("tidal_boundary", 3.0, 27.0, 0.6, 1.5),
-        ("wide_planet", 6.0, 25.0, 0.6, 20.0),
-    ]
-    generators = [
-        np.random.default_rng(child)
-        for child in np.random.SeedSequence(seed).spawn(len(regimes))
+    rngs = [
+        np.random.default_rng(c)
+        for c in np.random.SeedSequence(seed).spawn(len(_REGIMES))
     ]
     return [
         Encounter(
             f"{name}_{phase:03d}",
-            speed,
-            impact,
+            v,
+            b,
             1.0,
             1.0,
             1.0,
-            eccentricity,
-            semimajor,
+            e,
+            a,
             0.5,
             0.001,
             0.5,
             float(rng.uniform(-math.pi, math.pi)),
         )
-        for (name, speed, impact, eccentricity, semimajor), rng in zip(
-            regimes, generators, strict=True
-        )
+        for (name, v, b, e, a), rng in zip(_REGIMES, rngs, strict=True)
         for phase in range(phases)
     ]
 
@@ -272,54 +251,52 @@ def encounter_convergence(
     settings: list[EncounterSettings],
     reference: EncounterSettings | None = None,
 ) -> pd.DataFrame:
-    reference = EncounterSettings(1e-6, 1e-12) if reference is None else reference
+    ref = EncounterSettings(1e-6, 1e-12) if reference is None else reference
     if not encounters or not settings:
         raise ValueError("Provide encounters and numerical settings")
     if len({e.name for e in encounters}) != len(encounters):
         raise ValueError("Encounter names must be unique")
-    if any(reference.xi > s.xi or reference.epsilon > s.epsilon for s in settings):
+    if any(ref.xi > s.xi or ref.epsilon > s.epsilon for s in settings):
         raise ValueError(
             "Reference must use at least as small xi and epsilon as every trial"
         )
     rows = []
-    for encounter in encounters:
-        reference_result = integrate_encounter(encounter, reference)
-        for setting in settings:
-            result = integrate_encounter(encounter, setting)
-            result.update(
+    for enc in encounters:
+        ref_res = integrate_encounter(enc, ref)
+        for s in settings:
+            res = integrate_encounter(enc, s)
+            res.update(
                 {
-                    "reference_xi": reference.xi,
-                    "reference_epsilon": reference.epsilon,
-                    "reference_delta_e": reference_result["delta_e"],
-                    "reference_delta_a": reference_result["delta_a"],
-                    "reference_final_q": reference_result["final_q"],
-                    "reference_host_bound": reference_result["host_bound"],
-                    "reference_endpoint_class": reference_result["endpoint_class"],
-                    "endpoint_class_disagreement": result["endpoint_class"]
-                    != reference_result["endpoint_class"],
-                    "reference_energy_error_scaled": reference_result[
+                    "reference_xi": ref.xi,
+                    "reference_epsilon": ref.epsilon,
+                    "reference_delta_e": ref_res["delta_e"],
+                    "reference_delta_a": ref_res["delta_a"],
+                    "reference_final_q": ref_res["final_q"],
+                    "reference_host_bound": ref_res["host_bound"],
+                    "reference_endpoint_class": ref_res["endpoint_class"],
+                    "endpoint_class_disagreement": res["endpoint_class"]
+                    != ref_res["endpoint_class"],
+                    "reference_energy_error_scaled": ref_res[
                         "endpoint_energy_error_scaled"
                     ],
-                    "reference_angular_momentum_error_scaled": reference_result[
+                    "reference_angular_momentum_error_scaled": ref_res[
                         "endpoint_angular_momentum_error_scaled"
                     ],
-                    "reference_runtime_seconds": reference_result["runtime_seconds"],
-                    "abs_delta_e_error": abs(
-                        result["delta_e"] - reference_result["delta_e"]
-                    ),
+                    "reference_runtime_seconds": ref_res["runtime_seconds"],
+                    "abs_delta_e_error": abs(res["delta_e"] - ref_res["delta_e"]),
                     "abs_delta_a_error_over_initial_a": abs(
-                        result["delta_a"] - reference_result["delta_a"]
+                        res["delta_a"] - ref_res["delta_a"]
                     )
-                    / encounter.a,
+                    / enc.a,
                     "abs_q_error_over_initial_q": abs(
-                        result["final_q"] - reference_result["final_q"]
+                        res["final_q"] - ref_res["final_q"]
                     )
-                    / (encounter.a * (1.0 - encounter.e)),
-                    "host_bound_disagreement": result["host_bound"]
-                    != reference_result["host_bound"],
+                    / (enc.a * (1.0 - enc.e)),
+                    "host_bound_disagreement": res["host_bound"]
+                    != ref_res["host_bound"],
                 }
             )
-            rows.append(result)
+            rows.append(res)
     return pd.DataFrame(rows)
 
 
@@ -330,89 +307,86 @@ def summarize_convergence(
         raise ValueError("Provide nonempty results and 0 < confidence < 1")
     data = results.assign(regime=results.name.str.rsplit("_", n=1).str[0])
     rows = []
-    for (regime, xi, epsilon), group in data.groupby(["regime", "xi", "epsilon"]):
-        if group.name.duplicated().any():
+    for (regime, xi, eps), grp in data.groupby(["regime", "xi", "epsilon"]):
+        if grp.name.duplicated().any():
             raise ValueError("Duplicate encounter within a numerical setting")
-        n = len(group)
-        disagreements = int(group.endpoint_class_disagreement.sum())
-        interval = binomtest(disagreements, n).proportion_ci(confidence, method="exact")
-        row = {
+        n = len(grp)
+        dis = int(grp.endpoint_class_disagreement.sum())
+        iv = binomtest(dis, n).proportion_ci(confidence, method="exact")
+        surv = grp[grp.host_bound & grp.reference_host_bound]
+        row: dict[str, Any] = {
             "regime": regime,
             "xi": xi,
-            "epsilon": epsilon,
+            "epsilon": eps,
             "phases": n,
-            "class_disagreements": disagreements,
-            "class_disagreement_fraction": disagreements / n,
-            "class_disagreement_lower": interval.low,
-            "class_disagreement_upper": interval.high,
+            "class_disagreements": dis,
+            "class_disagreement_fraction": dis / n,
+            "class_disagreement_lower": iv.low,
+            "class_disagreement_upper": iv.high,
             "confidence": confidence,
-            "host_bound_disagreements": int(group.host_bound_disagreement.sum()),
-            "energy_error_max": group.endpoint_energy_error_scaled.max(),
+            "host_bound_disagreements": int(grp.host_bound_disagreement.sum()),
+            "energy_error_max": grp.endpoint_energy_error_scaled.max(),
+            "surviving_pairs": len(surv),
+            "ionised_pairs": int((~grp.host_bound & ~grp.reference_host_bound).sum()),
         }
-        surviving = group[group.host_bound & group.reference_host_bound]
-        row["surviving_pairs"] = len(surviving)
-        row["ionised_pairs"] = int(
-            (~group.host_bound & ~group.reference_host_bound).sum()
-        )
-        for column in ("abs_delta_e_error", "abs_q_error_over_initial_q"):
-            row[f"{column}_median"] = group[column].median()
-            row[f"{column}_p95"] = group[column].quantile(0.95)
-            row[f"{column}_max"] = group[column].max()
-            row[f"surviving_{column}_p95"] = surviving[column].quantile(0.95)
-            row[f"surviving_{column}_max"] = surviving[column].max()
+        for col in ("abs_delta_e_error", "abs_q_error_over_initial_q"):
+            row[f"{col}_median"] = grp[col].median()
+            row[f"{col}_p95"] = grp[col].quantile(0.95)
+            row[f"{col}_max"] = grp[col].max()
+            row[f"surviving_{col}_p95"] = surv[col].quantile(0.95)
+            row[f"surviving_{col}_max"] = surv[col].max()
         rows.append(row)
     return pd.DataFrame(rows)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--phases", type=int, default=2)
-    parser.add_argument("--xi", type=float, nargs="+", default=[1e-3, 1e-4, 1e-5])
-    parser.add_argument("--epsilon", type=float, nargs="+", default=[1e-9, 1e-11])
-    parser.add_argument("--reference-xi", type=float, default=1e-6)
-    parser.add_argument("--reference-epsilon", type=float, default=1e-12)
-    parser.add_argument("--regime", action="append")
-    parser.add_argument("--independent-check", action="store_true")
-    args = parser.parse_args()
-    encounters = benchmark_encounters(args.seed, args.phases)
-    if args.regime:
-        available = {e.name.rsplit("_", 1)[0] for e in encounters}
-        if not set(args.regime) <= available:
-            parser.error(f"Regimes must be selected from {sorted(available)}")
-        encounters = [e for e in encounters if e.name.rsplit("_", 1)[0] in args.regime]
-    settings = [
-        EncounterSettings(xi, epsilon) for xi in args.xi for epsilon in args.epsilon
-    ]
-    reference = EncounterSettings(args.reference_xi, args.reference_epsilon)
-    if any(reference.xi > s.xi or reference.epsilon > s.epsilon for s in settings):
-        parser.error("Reference xi and epsilon must be no larger than the trial values")
-    args.output.mkdir(parents=True, exist_ok=False)
+def run_validation_study(
+    output: Path | str,
+    *,
+    seed: int = 42,
+    phases: int = 2,
+    xi: Sequence[float] = (1e-3, 1e-4, 1e-5),
+    epsilon: Sequence[float] = (1e-9, 1e-11),
+    reference_xi: float = 1e-6,
+    reference_epsilon: float = 1e-12,
+    regimes: Sequence[str] | None = None,
+    independent_check: bool = False,
+) -> pd.DataFrame:
+    encounters = benchmark_encounters(seed, phases)
+    if regimes:
+        avail = {e.name.rsplit("_", 1)[0] for e in encounters}
+        if not set(regimes) <= avail:
+            raise ValueError(f"Regimes must be selected from {sorted(avail)}")
+        encounters = [e for e in encounters if e.name.rsplit("_", 1)[0] in regimes]
+    settings = [EncounterSettings(x, e) for x in xi for e in epsilon]
+    ref = EncounterSettings(reference_xi, reference_epsilon)
+    if any(ref.xi > s.xi or ref.epsilon > s.epsilon for s in settings):
+        raise ValueError(
+            "Reference xi and epsilon must be no larger than the trial values"
+        )
+
+    out_dir = Path(output)
+    out_dir.mkdir(parents=True, exist_ok=False)
     metadata = {
         **runtime_metadata(),
-        "seed": args.seed,
+        "seed": seed,
         "phase_reference": "unperturbed planetary mean anomaly at perturber pericentre",
         "phase_sampling_scheme": "per_regime_seed_sequence_v1",
         "encounters": [asdict(e) for e in encounters],
         "settings": [asdict(s) for s in settings],
-        "reference": asdict(reference),
-        "independent_check": args.independent_check,
+        "reference": asdict(ref),
+        "independent_check": independent_check,
     }
-    (args.output / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
-    results = encounter_convergence(encounters, settings, reference)
-    results.to_parquet(args.output / "convergence.parquet", index=False)
+    (out_dir / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    results = encounter_convergence(encounters, settings, ref)
+    results.to_parquet(out_dir / "convergence.parquet", index=False)
     summary = summarize_convergence(results)
-    summary.to_csv(args.output / "summary.csv", index=False)
-    print(summary.to_string(index=False))
-    if args.independent_check:
-        rows = []
-        for encounter in encounters:
-            if encounter.name.startswith("fast_"):
-                for method in ("ias15", "dop853"):
-                    rows.append(integrate_encounter(encounter, integrator=method))
-        pd.DataFrame(rows).to_parquet(args.output / "independent.parquet", index=False)
-
-
-if __name__ == "__main__":
-    main()
+    summary.to_csv(out_dir / "summary.csv", index=False)
+    if independent_check:
+        rows = [
+            integrate_encounter(enc, integrator=m)
+            for enc in encounters
+            if enc.name.startswith("fast_")
+            for m in ("ias15", "dop853")
+        ]
+        pd.DataFrame(rows).to_parquet(out_dir / "independent.parquet", index=False)
+    return summary

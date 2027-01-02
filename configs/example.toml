@@ -58,9 +58,9 @@ circularisation_threshold = 1.0e-3 # Eccentricity threshold for circularisation
 
 [numerics]
 encounter_xi = 1.0e-4         # Encounter integration truncation parameter
-ias15_epsilon = 1.0e-9        # REBOUND IAS15 tolerance
-tidal_step_fraction = 0.05    # Adaptive RK2 tidal step fraction
+ias15_epsilon = 1.0e-7        # REBOUND IAS15 tolerance
 tidal_threshold = 15.0        # Analytic validity tidal ratio (r_p / a)
 slow_threshold = 300.0        # Analytic validity slowness ratio (t_int / t_per)
 b_max = 75.0                  # Maximum impact parameter (au)
-phase_at_pericentre = false   # Anchor planetary mean anomaly at perturber pericentre
+phase_at_pericentre = true    # Anchor planetary mean anomaly at perturber pericentre
+nbody_early_exit = true       # Abort REBOUND early on tidal disruption

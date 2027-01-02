@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import pytest
 
-from hj import IMFConfig, ModelConfig, Plummer, PlummerConfig
+from hj import IMFConfig, ModelConfig, Plummer
 
 
-def make_test_plummer_config(**overrides) -> PlummerConfig:
+def make_test_cluster(**overrides) -> Plummer:
     defaults = {
         "N0": 1.0e6,
         "R0": 2.0,
@@ -17,11 +17,7 @@ def make_test_plummer_config(**overrides) -> PlummerConfig:
         "r_max": 100.0,
     }
     defaults.update(overrides)
-    return PlummerConfig(**defaults)
-
-
-def make_test_cluster(**overrides) -> Plummer:
-    return Plummer.from_config(make_test_plummer_config(**overrides))
+    return Plummer(**defaults)
 
 
 def make_test_imf(**overrides) -> IMFConfig:

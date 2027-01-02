@@ -51,7 +51,7 @@ python -m pip install -e .
 
 ## Configuration
 
-All config can be specified in TOML files. Please refer to the example: [configs/example.toml](configs/example.toml).
+All simulation parameters are specified in TOML files. See [configs/example.toml](configs/example.toml) for a generic template or [configs/47_tuc.toml](configs/47_tuc.toml) for the 47 Tucanae parameters from the paper.
 
 ```sh
 mkdir -p configs/local
@@ -62,12 +62,10 @@ hj show-config configs/local/my_cluster.toml
 
 ## Usage
 
-### Command Line
-
 Run a single simulation batch:
 
 ```sh
-hj run configs/example.toml \
+hj run configs/47_tuc.toml \
     --num-systems 1000 \
     --seed 42 \
     --n-jobs 4
@@ -84,40 +82,21 @@ hj paired configs/example.toml \
     --resume
 ```
 
-### Python API
+## Engine
 
-Load and run an experiment directly from a TOML file:
+Simulations run on a compiled C99 engine (`hj/engine/`) linked directly against the installed REBOUND library (auto-compiled on first import via `cc`):
 
-```python
-from hj import HJModel
+- **Work-stealing `pthread` pool:** Evolves each system from $t = 0$ to termination with densest core systems scheduled first and one reused `reb_simulation` per worker thread.
+- **Exact $O(1)$ equilibrium tides:** Exploits the angular-momentum invariant $\alpha = a(1 - e^2)$ via a precomputed cubic Hermite lookup table with Newton inversion, conserving $a(1 - e^2)$ to machine precision.
+- **Direct REBOUND C API:** Runs IAS15 in C with early exit on tidal disruption ($r_{12} < R_{\text{td}}$).
 
-model = HJModel.from_toml("configs/example.toml")
-model.run_config()
-```
+## Reproducing Wirth, Clarke & Winter (2025)
 
-## Results
+After publication, two fixes were made on `main`: commit `a507b65` corrected the perturber orbit mass parameter from `m1 + m2` to `m1 + m2 + m3`, and the RK2 tidal integrator was replaced with an exact $O(1)$ angular-momentum-conserving solver. Including `m3` strengthens gravitational focusing and shifts systems from NM to ION by ~12–13 pp in hybrid mode (~6.1 pp in analytic mode), while the headline hybrid HJ and TD rates remain statistically consistent with the published values (analytic HJ decreases by ~13%, from `0.0040` to `0.0035`).
 
-Compute outcome probabilities for the whole cluster (or a radial selection):
+`main` retains both fixes unconditionally. To reproduce the published Table 3 with the pre-`a507b65` mass parameter and RK2 tidal solver, check out the `wirth2025-published` branch:
 
-```python
-total = model.results.compute_outcome_probabilities()
-core = model.results.compute_outcome_probabilities(r_range=(0.0, 0.5))
-
-print(f"HJ fraction: {total['HJ']:.3%}")
-```
-
-Plot the final states in the phase plane:
-
-```python
-import matplotlib.pyplot as plt
-
-fig, ax = plt.subplots(figsize=(6, 4))
-
-model.results.plot_phase_plane(ax)
-
-ax.set_xlabel(r"$a$ / au")
-ax.legend(frameon=False)
-
-fig.tight_layout()
-plt.show()
+```sh
+git checkout wirth2025-published
+hj run configs/47_tuc.toml --num-systems 500000
 ```

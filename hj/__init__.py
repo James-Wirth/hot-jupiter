@@ -4,7 +4,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from hj.clusters import Cluster, LocalEnvironment, Plummer
+    from hj.cluster import Cluster, LocalEnvironment, Plummer
     from hj.config import (
         ExperimentConfig,
         IMFConfig,
@@ -12,54 +12,63 @@ if TYPE_CHECKING:
         NumericalSettings,
         PairedConfig,
         PlanetConfig,
-        PlummerConfig,
         PopulationConfig,
         StoppingConfig,
+        TidalConfig,
     )
-    from hj.model import HJModel
-    from hj.state import StopCode
+    from hj.io import load_run, load_runs, save_run
+    from hj.paired import run_paired_experiment, run_paired_from_config
+    from hj.runner import (
+        evolve,
+        run_and_save,
+        run_experiment,
+        simulate,
+        simulate_experiment,
+    )
+    from hj.types import RunResult, State, StopCode
 
 __all__ = [
-    "HJModel",
-    "Cluster",
-    "LocalEnvironment",
-    "Plummer",
-    "PlummerConfig",
     "IMFConfig",
     "PopulationConfig",
     "PlanetConfig",
+    "TidalConfig",
     "StoppingConfig",
+    "NumericalSettings",
     "ModelConfig",
     "PairedConfig",
     "ExperimentConfig",
-    "NumericalSettings",
+    "Cluster",
+    "LocalEnvironment",
+    "Plummer",
     "StopCode",
+    "State",
+    "RunResult",
+    "evolve",
+    "simulate",
+    "simulate_experiment",
+    "run_and_save",
+    "run_experiment",
+    "save_run",
+    "load_run",
+    "load_runs",
+    "run_paired_experiment",
+    "run_paired_from_config",
 ]
 
-_EXPORTS: dict[str, tuple[str, str]] = {
-    "Cluster": ("hj.clusters", "Cluster"),
-    "LocalEnvironment": ("hj.clusters", "LocalEnvironment"),
-    "Plummer": ("hj.clusters", "Plummer"),
-    "PlummerConfig": ("hj.config", "PlummerConfig"),
-    "IMFConfig": ("hj.config", "IMFConfig"),
-    "PopulationConfig": ("hj.config", "PopulationConfig"),
-    "PlanetConfig": ("hj.config", "PlanetConfig"),
-    "StoppingConfig": ("hj.config", "StoppingConfig"),
-    "ModelConfig": ("hj.config", "ModelConfig"),
-    "PairedConfig": ("hj.config", "PairedConfig"),
-    "ExperimentConfig": ("hj.config", "ExperimentConfig"),
-    "NumericalSettings": ("hj.config", "NumericalSettings"),
-    "HJModel": ("hj.model", "HJModel"),
-    "StopCode": ("hj.state", "StopCode"),
+_EXPORTS: dict[str, str] = {
+    **dict.fromkeys(__all__[:9], "hj.config"),
+    **dict.fromkeys(__all__[9:12], "hj.cluster"),
+    **dict.fromkeys(__all__[12:15], "hj.types"),
+    **dict.fromkeys(__all__[15:20], "hj.runner"),
+    **dict.fromkeys(__all__[20:23], "hj.io"),
+    **dict.fromkeys(__all__[23:25], "hj.paired"),
 }
 
 
 def __getattr__(name: str) -> Any:
-    target = _EXPORTS.get(name)
-    if target is None:
+    if (mod := _EXPORTS.get(name)) is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    module_name, attr_name = target
-    value = getattr(import_module(module_name), attr_name)
+    value = getattr(import_module(mod), name)
     globals()[name] = value
     return value
 

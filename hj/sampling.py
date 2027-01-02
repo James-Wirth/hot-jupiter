@@ -4,9 +4,17 @@ import math
 
 import numpy as np
 
-from hj.config import IMFConfig, PlanetConfig, PopulationConfig
+from hj.cluster import Cluster
+from hj.config import IMFConfig, ModelConfig, PlanetConfig, PopulationConfig
+from hj.types import State
 
-__all__ = ["sample_e_init", "sample_a_init", "sample_m1", "sample_m2"]
+__all__ = [
+    "sample_e_init",
+    "sample_a_init",
+    "sample_m1",
+    "sample_m2",
+    "sample_initial_conditions",
+]
 
 
 def _sample_power_law(
@@ -32,23 +40,20 @@ def _sample_broken_power_law(
         return _sample_power_law(rng.random(n), x_min, x_max, slope2)
     if x_br >= x_max:
         return _sample_power_law(rng.random(n), x_min, x_max, slope1)
-
-    p1 = slope1 + 1.0
-    p2 = slope2 + 1.0
+    p1, p2 = slope1 + 1.0, slope2 + 1.0
     i1 = math.log(x_br / x_min) if p1 == 0.0 else (x_br**p1 - x_min**p1) / p1
+    scale = x_br ** (slope1 - slope2)
     i2 = (
-        x_br ** (slope1 - slope2) * math.log(x_max / x_br)
+        scale * math.log(x_max / x_br)
         if p2 == 0.0
-        else x_br ** (slope1 - slope2) * (x_max**p2 - x_br**p2) / p2
+        else scale * (x_max**p2 - x_br**p2) / p2
     )
-    prob1 = i1 / (i1 + i2)
-
-    u = rng.random(n)
-    v = rng.random(n)
-    in_low = u < prob1
-    low = _sample_power_law(v, x_min, x_br, slope1)
-    high = _sample_power_law(v, x_br, x_max, slope2)
-    return np.where(in_low, low, high)
+    u, v = rng.random(n), rng.random(n)
+    return np.where(
+        u < i1 / (i1 + i2),
+        _sample_power_law(v, x_min, x_br, slope1),
+        _sample_power_law(v, x_br, x_max, slope2),
+    )
 
 
 def sample_e_init(
@@ -59,15 +64,13 @@ def sample_e_init(
     pop = PopulationConfig() if population is None else population
     two_sigma_sq = 2.0 * pop.e_init_rms**2
     f_max = 1.0 - math.exp(-(pop.e_init_max**2) / two_sigma_sq)
-    e_min = pop.e_init_min
-
     out = np.empty(n, dtype=np.float64)
     filled = 0
     while filled < n:
         need = n - filled
         u = rng.random(int(need * 1.1) + 8)
         cand = np.sqrt(two_sigma_sq * np.log(1.0 / (1.0 - u * f_max)))
-        accepted = cand[cand >= e_min]
+        accepted = cand[cand >= pop.e_init_min]
         take = min(accepted.size, need)
         out[filled : filled + take] = accepted[:take]
         filled += take
@@ -85,11 +88,7 @@ def sample_a_init(
     )
 
 
-def sample_m1(
-    n: int,
-    rng: np.random.Generator,
-    imf: IMFConfig,
-) -> np.ndarray:
+def sample_m1(n: int, rng: np.random.Generator, imf: IMFConfig) -> np.ndarray:
     m_upper = imf.effective_host_m_max
     if m_upper <= imf.m_br:
         return _sample_power_law(rng.random(n), imf.m_min, m_upper, imf.alpha1)
@@ -105,3 +104,17 @@ def sample_m2(
 ) -> np.ndarray:
     pl = PlanetConfig() if planet is None else planet
     return np.full(n, pl.mass, dtype=np.float64)
+
+
+def sample_initial_conditions(
+    n: int, cluster: Cluster, rng: np.random.Generator, config: ModelConfig
+) -> State:
+    state = State.empty(n, r_p=config.planet.radius)
+    state.lagrange[:] = cluster.sample_lagrange(n_samples=n, t=0.0, rng=rng)
+    state.e_init[:] = sample_e_init(n, rng, config.population)
+    state.a_init[:] = sample_a_init(n, rng, config.population)
+    state.m1[:] = sample_m1(n, rng, config.imf)
+    state.m2[:] = sample_m2(n, rng, config.planet)
+    state.e[:] = state.e_init
+    state.a[:] = state.a_init
+    return state

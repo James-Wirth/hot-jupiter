@@ -8,12 +8,12 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from hj.clusters import Cluster
-from hj.config import ExperimentConfig, ModelConfig, NumericalSettings
-from hj.diagnostics import outcome_diagnostics
-from hj.model import HJModel, _write_json_atomic
-from hj.provenance import runtime_metadata
-from hj.statistics import (
+from hj.cluster import Cluster
+from hj.config import ExperimentConfig, ModelConfig, NumericalSettings, PairedConfig
+from hj.io import load_runs, runtime_metadata, write_json_atomic
+from hj.runner import run_and_save
+from hj.stats import (
+    outcome_diagnostics,
     outcome_intervals,
     paired_outcome_transitions,
     paired_replicate_comparison,
@@ -23,46 +23,52 @@ from hj.statistics import (
 __all__ = ["run_paired_experiment", "run_paired_from_config"]
 
 
+def _pick(*values: Any) -> Any:
+    return next((v for v in values if v is not None), None)
+
+
 def _completed_seeds(
-    model: HJModel,
+    arm_dir: Path,
     expected: dict[str, Any],
     allowed_seeds: set[int],
     source_hash: str,
 ) -> set[int]:
     completed: set[int] = set()
-    for directory in sorted(model.exp_path.glob("run_*")):
-        metadata_path = directory / "metadata.json"
-        if not metadata_path.exists():
+    if not arm_dir.exists():
+        return completed
+    for directory in sorted(arm_dir.glob("run_*")):
+        meta_path = directory / "metadata.json"
+        if not meta_path.exists():
             raise ValueError(f"Missing metadata in {directory}")
-        metadata = json.loads(metadata_path.read_text())
-        seed = metadata["seed_entropy"]
+        meta = json.loads(meta_path.read_text())
+        seed = meta["seed_entropy"]
         if seed not in allowed_seeds:
             raise ValueError(f"Unexpected replicate seed in {directory}")
-        if metadata.get("source_sha256") != source_hash:
+        if meta.get("source_sha256") != source_hash:
             raise ValueError(f"Source differs in {directory}")
-        if any(metadata.get(key) != value for key, value in expected.items()):
+        if any(meta.get(k) != v for k, v in expected.items()):
             raise ValueError(f"Configuration differs in {directory}")
-        if metadata["status"] != "complete":
-            if (directory / "results.parquet").exists():
+        has_results = (directory / "results.parquet").exists()
+        if meta["status"] != "complete":
+            if has_results:
                 raise ValueError(f"Incomplete run has results in {directory}")
             continue
-        if not (directory / "results.parquet").exists():
+        if not has_results:
             raise ValueError(f"Completed run has no results in {directory}")
         if seed in completed:
-            raise ValueError(f"Duplicate completed replicate seed in {model.exp_path}")
+            raise ValueError(f"Duplicate completed replicate seed in {arm_dir}")
         completed.add(seed)
     return completed
 
 
-def _summarize(
+def _summarize_paired(
     output: Path,
-    models: dict[str, HJModel],
+    arm_dirs: dict[str, Path],
     completed_pairs: set[int],
     r_max: float,
 ) -> pd.DataFrame | None:
-    paired_ids = {str(seed) for seed in completed_pairs}
-    frames: dict[str, pd.DataFrame] = {}
-    initial_columns = [
+    paired_ids = {str(s) for s in completed_pairs}
+    init_cols = [
         "replicate_id",
         "system_id",
         "e_init",
@@ -71,16 +77,17 @@ def _summarize(
         "m2",
         "lagrange",
     ]
+    frames: dict[str, pd.DataFrame] = {}
     initial: pd.DataFrame | None = None
-    for label, model in models.items():
-        model.invalidate_cache()
-        df = model.df
+    for label, arm_dir in arm_dirs.items():
+        df = load_runs(arm_dir)
         df = df[df.replicate_id.isin(paired_ids)].sort_values(
             ["replicate_id", "system_id"]
         )
+        cur_init = df[init_cols].reset_index(drop=True)
         if initial is None:
-            initial = df[initial_columns].reset_index(drop=True)
-        elif not initial.equals(df[initial_columns].reset_index(drop=True)):
+            initial = cur_init
+        elif not initial.equals(cur_init):
             raise ValueError("Paired treatments have different initial populations")
         frames[label] = df[df.r <= r_max]
         if set(frames[label].replicate_id) != paired_ids:
@@ -93,15 +100,16 @@ def _summarize(
             replicate_intervals(frames[label]).to_csv(
                 output / f"{label}_replicates.csv"
             )
+
     paired_outcome_transitions(frames["treatment"], frames["baseline"]).to_csv(
         output / "transition_counts.csv"
     )
     negative = frames["baseline"][frames["baseline"].e < 0]
     keys = ["replicate_id", "system_id"]
-    treatment_negative = frames["treatment"].merge(
+    treatment_neg = frames["treatment"].merge(
         negative[keys], on=keys, validate="one_to_one"
     )
-    paired_outcome_transitions(treatment_negative, negative).to_csv(
+    paired_outcome_transitions(treatment_neg, negative).to_csv(
         output / "negative_e_transition_counts.csv"
     )
     if len(paired_ids) >= 2:
@@ -114,7 +122,7 @@ def _summarize(
 
 
 def run_paired_experiment(
-    output: Path,
+    output: Path | str,
     *,
     cluster: Cluster,
     config: ModelConfig,
@@ -134,11 +142,12 @@ def run_paired_experiment(
     effective_r_max = cluster.r_max if r_max is None else float(r_max)
     if (
         not np.isfinite(time_myr)
-        or time_myr < 0
+        or time_myr < 0.0
         or not np.isfinite(effective_r_max)
-        or effective_r_max <= 0
+        or effective_r_max <= 0.0
     ):
         raise ValueError("Require finite time >= 0 and finite radius > 0")
+
     treatment_numerics = (
         replace(config.numerics, phase_at_pericentre=True)
         if treatment_numerics is None
@@ -155,9 +164,6 @@ def run_paired_experiment(
     ):
         raise ValueError("Cutoff comparisons must align phases at pericentre")
 
-    treatment_config = replace(config, numerics=treatment_numerics)
-    baseline_config = replace(config, numerics=baseline_numerics)
-
     provenance = runtime_metadata()
     configuration: dict[str, Any] = {
         "num_systems": num_systems,
@@ -165,18 +171,15 @@ def run_paired_experiment(
         "seed": seed,
         "cluster": cluster.to_dict(),
         "cluster_type": type(cluster).__name__,
-        "imf": config.imf.to_dict(),
-        "population": config.population.to_dict(),
-        "planet": config.planet.to_dict(),
-        "stopping": config.stopping.to_dict(),
+        **{k: v for k, v in config.to_dict().items() if k != "numerics"},
         "r_max": effective_r_max,
         "treatment_numerics": treatment_numerics.to_dict(),
         "baseline_numerics": baseline_numerics.to_dict(),
         "baseline_hybrid": baseline_hybrid,
-        "source_sha256": provenance["source_sha256"],
-        "packages": provenance["packages"],
-        "python": provenance["python"],
-        "platform": provenance["platform"],
+        **{
+            k: provenance[k]
+            for k in ("source_sha256", "packages", "python", "platform")
+        },
     }
     output = Path(output)
     manifest_path = output / "manifest.json"
@@ -210,59 +213,68 @@ def run_paired_experiment(
             "n_jobs": n_jobs,
         }
     )
-    models = {label: HJModel(label, output) for label in ("baseline", "treatment")}
+
+    arm_dirs = {label: output / label for label in ("baseline", "treatment")}
+    for arm_dir in arm_dirs.values():
+        arm_dir.mkdir(parents=True, exist_ok=True)
     modes = {"baseline": baseline_hybrid, "treatment": True}
-    configs = {"baseline": baseline_config, "treatment": treatment_config}
-    completed: dict[str, set[int]] = {}
-    for label, model in models.items():
-        expected = {
-            "num_systems": num_systems,
-            "time_myr": float(time_myr),
-            "cluster": cluster.to_dict(),
-            "cluster_type": type(cluster).__name__,
-            "config": configs[label].to_dict(),
-            "hybrid_switch": modes[label],
-        }
-        completed[label] = _completed_seeds(
-            model, expected, set(seeds), provenance["source_sha256"]
+    configs = {
+        "baseline": replace(config, numerics=baseline_numerics),
+        "treatment": replace(config, numerics=treatment_numerics),
+    }
+    completed = {
+        label: _completed_seeds(
+            arm_dir,
+            {
+                "num_systems": num_systems,
+                "time_myr": float(time_myr),
+                "cluster": cluster.to_dict(),
+                "cluster_type": type(cluster).__name__,
+                "config": configs[label].to_dict(),
+                "hybrid_switch": modes[label],
+            },
+            set(seeds),
+            provenance["source_sha256"],
         )
-    _write_json_atomic(manifest_path, manifest)
+        for label, arm_dir in arm_dirs.items()
+    }
+    write_json_atomic(manifest_path, manifest)
 
     all_seeds = set(seeds)
     result: pd.DataFrame | None = None
     last_summarized: set[int] | None = None
     try:
-        for index, replicate_seed in enumerate(seeds):
-            for label, model in models.items():
-                if replicate_seed in completed[label]:
-                    continue
-                model.run(
-                    time_myr,
-                    num_systems,
-                    cluster,
-                    configs[label],
-                    hybrid_switch=modes[label],
-                    seed=replicate_seed,
-                    n_jobs=n_jobs,
-                )
-                completed[label].add(replicate_seed)
+        for index, rep_seed in enumerate(seeds):
+            for label, arm_dir in arm_dirs.items():
+                if rep_seed not in completed[label]:
+                    run_and_save(
+                        arm_dir,
+                        cluster,
+                        configs[label],
+                        num_systems=num_systems,
+                        time_myr=time_myr,
+                        hybrid_switch=modes[label],
+                        seed=rep_seed,
+                        n_jobs=n_jobs,
+                    )
+                    completed[label].add(rep_seed)
             paired = completed["baseline"] & completed["treatment"]
             manifest["completed_pairs"] = len(paired)
-            _write_json_atomic(manifest_path, manifest)
-            result = _summarize(output, models, paired, effective_r_max)
+            write_json_atomic(manifest_path, manifest)
+            result = _summarize_paired(output, arm_dirs, paired, effective_r_max)
             last_summarized = set(paired)
             print(f"Completed pair {index + 1}/{num_replicates}", flush=True)
         if last_summarized != all_seeds or result is None:
-            result = _summarize(output, models, all_seeds, effective_r_max)
+            result = _summarize_paired(output, arm_dirs, all_seeds, effective_r_max)
         manifest["status"] = "complete"
         manifest.pop("error", None)
-        _write_json_atomic(manifest_path, manifest)
+        write_json_atomic(manifest_path, manifest)
         assert result is not None
         return result
     except Exception as exc:
         manifest["status"] = "failed"
         manifest["error"] = f"{type(exc).__name__}: {exc}"
-        _write_json_atomic(manifest_path, manifest)
+        write_json_atomic(manifest_path, manifest)
         raise
 
 
@@ -281,70 +293,39 @@ def run_paired_from_config(
     n_jobs: int | None = None,
     resume: bool = False,
 ) -> pd.DataFrame:
-    paired = experiment.paired
-    resolved_output = (
-        Path(output)
-        if output is not None
-        else (
-            paired.output if paired is not None and paired.output is not None else None
-        )
+    paired = experiment.paired or PairedConfig()
+    resolved_output = Path(
+        _pick(output, paired.output, experiment.base_dir / f"{experiment.name}_paired")
     )
-    if resolved_output is None:
-        resolved_output = experiment.base_dir / f"{experiment.name}_paired"
-
-    resolved_replicates = (
-        num_replicates
-        if num_replicates is not None
-        else (paired.num_replicates if paired is not None else 8)
-    )
-    resolved_systems = (
-        num_systems if num_systems is not None else experiment.num_systems
-    )
-    resolved_time = time_myr if time_myr is not None else experiment.time_myr
-    resolved_seed = (
-        seed
-        if seed is not None
-        else (experiment.seed if experiment.seed is not None else 42)
-    )
-    resolved_baseline_hybrid = (
-        baseline_hybrid
-        if baseline_hybrid is not None
-        else (paired.baseline_hybrid if paired is not None else False)
-    )
-    resolved_r_max = (
-        r_max
-        if r_max is not None
-        else (paired.r_max if paired is not None else experiment.cluster.r_max)
-    )
-    resolved_jobs = n_jobs if n_jobs is not None else experiment.n_jobs
-
     resolved_treatment = (
         treatment_numerics
         if treatment_numerics is not None
-        else replace(experiment.numerics, phase_at_pericentre=True)
+        else replace(experiment.model.numerics, phase_at_pericentre=True)
     )
-    if baseline_numerics is not None:
-        resolved_baseline = baseline_numerics
-    elif paired is not None and paired.baseline_numerics is not None:
-        resolved_baseline = replace(
-            paired.baseline_numerics,
-            phase_at_pericentre=resolved_treatment.phase_at_pericentre,
+    resolved_baseline = (
+        baseline_numerics
+        if baseline_numerics is not None
+        else (
+            replace(
+                paired.baseline_numerics,
+                phase_at_pericentre=resolved_treatment.phase_at_pericentre,
+            )
+            if paired.baseline_numerics is not None
+            else resolved_treatment
         )
-    else:
-        resolved_baseline = resolved_treatment
-
+    )
     return run_paired_experiment(
         resolved_output,
-        cluster=experiment.build_cluster(),
+        cluster=experiment.cluster,
         config=experiment.model,
-        num_replicates=resolved_replicates,
-        num_systems=resolved_systems,
-        time_myr=resolved_time,
-        seed=resolved_seed,
+        num_replicates=_pick(num_replicates, paired.num_replicates),
+        num_systems=_pick(num_systems, experiment.num_systems),
+        time_myr=_pick(time_myr, experiment.time_myr),
+        seed=_pick(seed, experiment.seed, 42),
         treatment_numerics=resolved_treatment,
         baseline_numerics=resolved_baseline,
-        baseline_hybrid=resolved_baseline_hybrid,
-        r_max=resolved_r_max,
-        n_jobs=resolved_jobs,
+        baseline_hybrid=_pick(baseline_hybrid, paired.baseline_hybrid),
+        r_max=_pick(r_max, paired.r_max, experiment.cluster.r_max),
+        n_jobs=_pick(n_jobs, experiment.n_jobs),
         resume=resume,
     )

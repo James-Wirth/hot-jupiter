@@ -1,0 +1,71 @@
+# 47 Tucanae experiment configuration for:
+# Wirth, Clarke & Winter (2025), MNRAS 542, 1761
+# https://doi.org/10.1093/mnras/staf1325
+#
+# Uses the corrected perturber orbit mass parameter (m1 + m2 + m3, commit a507b65)
+# and the exact O(1) tidal solver.
+# Set num_systems = 500000 to match the paper's Monte Carlo sample size.
+# For exact reproduction of the published Table 3 (pre-a507b65 mass + RK2 tides),
+# check out the `wirth2025-published` branch and run:
+#   hj run configs/47_tuc.toml --num-systems 500000
+
+[experiment]
+name = "47tuc_hybrid"
+base_dir = "data"
+time_myr = 12000.0
+num_systems = 1000
+hybrid_switch = true
+seed = 42
+n_jobs = -1
+
+[cluster]
+# Time-dependent Plummer profile for 47 Tucanae (Giersz & Heggie 2011)
+type = "plummer"
+N0 = 2.0e6
+R0 = 1.91
+A = 6.991e-4
+M_avg = 0.8
+M0 = 1.64e6
+M1 = 0.9e6
+T_AGE = 12000.0
+r_max = 100.0
+
+[imf]
+# 47 Tucanae IMF (Giersz & Heggie 2011)
+m_min = 0.08
+m_br = 0.8
+m_max = 50.0
+alpha1 = -0.4
+alpha2 = -2.8
+
+[population]
+# Initial semi-major axis (Fernandes et al. 2019) & truncated Rayleigh eccentricity
+a_min = 1.0
+a_br = 2.5
+a_max = 30.0
+s1 = 0.80
+s2 = -1.83
+e_init_rms = 0.33
+e_init_min = 0.05
+e_init_max = 0.6
+
+[planet]
+mass = 1.0e-3
+radius = 4.7e-4
+k_p = 0.25
+tau_p = 2.1e-14
+eta = 2.7
+
+[stopping]
+max_hj_period_days = 10.0
+max_wj_period_days = 100.0
+circularisation_threshold = 1.0e-3
+
+[numerics]
+encounter_xi = 1.0e-4
+ias15_epsilon = 1.0e-7
+tidal_threshold = 15.0
+slow_threshold = 300.0
+b_max = 75.0
+phase_at_pericentre = true
+nbody_early_exit = true
